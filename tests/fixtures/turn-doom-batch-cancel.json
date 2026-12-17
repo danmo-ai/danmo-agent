@@ -1,0 +1,377 @@
+{
+  "exchanges": [
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "loop_tool",
+            "description": "loop_tool",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "later_tool",
+            "description": "later_tool",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "loop_tool-id",
+            "Name": "loop_tool",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "loop_tool-id",
+                "Name": "loop_tool",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "loop_tool-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "loop_tool-id",
+            "Name": "loop_tool",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "loop_tool",
+            "description": "loop_tool",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "later_tool",
+            "description": "later_tool",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "loop_tool-id-0",
+            "Name": "loop_tool",
+            "Arguments": {},
+            "RepairedFrom": ""
+          },
+          {
+            "ID": "later_tool-id-1",
+            "Name": "later_tool",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    }
+  ],
+  "events": [
+    {
+      "seq": 1,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 2,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "loop_tool-id",
+        "name": "loop_tool",
+        "description": "loop_tool",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 3,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "loop_tool-id",
+        "name": "loop_tool",
+        "description": "loop_tool",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 4,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "loop_tool-id",
+        "name": "loop_tool",
+        "description": "loop_tool",
+        "status": "completed",
+        "output": "loop_tool-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 5,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 6,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 7,
+      "type": "tool.error",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "later_tool-id-1",
+        "name": "later_tool",
+        "description": "later_tool",
+        "status": "error",
+        "error": "cancelled"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 8,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 9,
+      "type": "turn.failed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "turnId": "turn-1",
+        "status": "failed",
+        "summary": "doom loop for loop_tool"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 10,
+      "type": "error",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "message": "doom loop for loop_tool",
+        "kind": "doom_loop"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 11,
+      "type": "report",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "status": "failed",
+        "summary": "doom loop for loop_tool",
+        "confidence": 0,
+        "stepsUsed": 0
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 12,
+      "type": "turn.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "turnId": "turn-1",
+        "status": "failed",
+        "summary": "doom loop for loop_tool"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "turn_log": [
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "loop_tool-id",
+            "name": "loop_tool"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "loop_tool-id",
+        "name": "loop_tool",
+        "output": "loop_tool-ok"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "loop_tool-id-0",
+            "name": "loop_tool"
+          },
+          {
+            "arguments": {},
+            "id": "later_tool-id-1",
+            "name": "later_tool"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "loop_tool-id-0",
+        "name": "loop_tool",
+        "output": "doom loop detected"
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "later_tool-id-1",
+        "name": "later_tool",
+        "output": "cancelled"
+      }
+    }
+  ],
+  "turn_status": {
+    "turn-1": "failed"
+  },
+  "session_status": {
+    "session-1": "failed"
+  },
+  "approvals": {}
+}

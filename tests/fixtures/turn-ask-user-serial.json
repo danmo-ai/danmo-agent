@@ -1,0 +1,386 @@
+{
+  "exchanges": [
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "background_tool",
+            "description": "background_tool",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "ask_user",
+            "description": "ask_user",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "background_tool-id-0",
+            "Name": "background_tool",
+            "Arguments": {},
+            "RepairedFrom": ""
+          },
+          {
+            "ID": "ask_user-id-1",
+            "Name": "ask_user",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "background_tool-id-0",
+                "Name": "background_tool",
+                "Arguments": {},
+                "RepairedFrom": ""
+              },
+              {
+                "ID": "ask_user-id-1",
+                "Name": "ask_user",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "background_tool-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "background_tool-id-0",
+            "Name": "background_tool",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "user answer",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "ask_user-id-1",
+            "Name": "ask_user",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "background_tool",
+            "description": "background_tool",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "ask_user",
+            "description": "ask_user",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "answered",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": null,
+        "Usage": null,
+        "Done": true,
+        "EffectiveParameters": null
+      }
+    }
+  ],
+  "events": [
+    {
+      "seq": 1,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 2,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "ask_user-id-1",
+        "name": "ask_user",
+        "description": "ask_user",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 3,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "ask_user-id-1",
+        "name": "ask_user",
+        "description": "ask_user",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 4,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "background_tool-id-0",
+        "name": "background_tool",
+        "description": "background_tool",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 5,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "background_tool-id-0",
+        "name": "background_tool",
+        "description": "background_tool",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 6,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "background_tool-id-0",
+        "name": "background_tool",
+        "description": "background_tool",
+        "status": "completed",
+        "output": "background_tool-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 7,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "ask_user-id-1",
+        "name": "ask_user",
+        "description": "ask_user",
+        "status": "completed",
+        "output": "user answer"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 8,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 9,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 10,
+      "type": "agent.message",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "text": "answered"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 11,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 12,
+      "type": "report",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "status": "done",
+        "summary": "answered",
+        "confidence": 0.8,
+        "stepsUsed": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 13,
+      "type": "turn.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "turnId": "turn-1",
+        "status": "done",
+        "summary": "answered"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "turn_log": [
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "background_tool-id-0",
+            "name": "background_tool"
+          },
+          {
+            "arguments": {},
+            "id": "ask_user-id-1",
+            "name": "ask_user"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "background_tool-id-0",
+        "name": "background_tool",
+        "output": "background_tool-ok"
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "ask_user-id-1",
+        "name": "ask_user",
+        "output": "user answer"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "content": "answered"
+      }
+    }
+  ],
+  "turn_status": {
+    "turn-1": "completed"
+  },
+  "session_status": {
+    "session-1": "completed"
+  },
+  "approvals": {}
+}

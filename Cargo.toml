@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["crates/agent", "crates/agent-core", "crates/agent-catalog", "crates/agent-mcp", "crates/agent-proto", "crates/agent-runtime", "crates/agent-settings", "crates/agent-store", "crates/agent-tool-registry", "crates/agent-builtin-tools", "crates/agentd", "crates/agent-provider", "crates/llm-client", "crates/llm-types"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+async-stream = "0.3"
+base64 = "0.22"
+futures = "0.3"
+futures-core = "0.3"
+async-trait = "0.1"
+dashmap = "6"
+llm-client = { path = "crates/llm-client" }
+llm-types = { path = "crates/llm-types" }
+futures-util = "0.3"
+prost = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
+tonic = "0.12"
+tonic-build = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+tempfile = "3"
+wiremock = "0.6"

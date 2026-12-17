@@ -1,0 +1,2003 @@
+{
+  "exchanges": [
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "tool_a",
+            "description": "tool_a",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "tool_b",
+            "description": "tool_b",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "tool_a-id",
+            "Name": "tool_a",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "tool_a",
+            "description": "tool_a",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "tool_b",
+            "description": "tool_b",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "tool_b-id",
+            "Name": "tool_b",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "tool_a",
+            "description": "tool_a",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "tool_b",
+            "description": "tool_b",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "tool_a-id",
+            "Name": "tool_a",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "tool_a",
+            "description": "tool_a",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "tool_b",
+            "description": "tool_b",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "tool_b-id",
+            "Name": "tool_b",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "tool_a",
+            "description": "tool_a",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "tool_b",
+            "description": "tool_b",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "tool_a-id",
+            "Name": "tool_a",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "tool_a",
+            "description": "tool_a",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "tool_b",
+            "description": "tool_b",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "tool_b-id",
+            "Name": "tool_b",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "tool_a",
+            "description": "tool_a",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "tool_b",
+            "description": "tool_b",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "tool_a-id",
+            "Name": "tool_a",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_b-id",
+                "Name": "tool_b",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_b-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_b-id",
+            "Name": "tool_b",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "tool_a-id",
+                "Name": "tool_a",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "tool_a-ok",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "tool_a-id",
+            "Name": "tool_a",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "tool_a",
+            "description": "tool_a",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "tool_b",
+            "description": "tool_b",
+            "parameters": {
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "tool_b-id",
+            "Name": "tool_b",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    }
+  ],
+  "events": [
+    {
+      "seq": 1,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 2,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 3,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 4,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "completed",
+        "output": "tool_a-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 5,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 6,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 7,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 8,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 9,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "completed",
+        "output": "tool_b-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 10,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 11,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 3
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 12,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 13,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 14,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "completed",
+        "output": "tool_a-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 15,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 3
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 16,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 4
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 17,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 18,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 19,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "completed",
+        "output": "tool_b-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 20,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 4
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 21,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 5
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 22,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 23,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 24,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "completed",
+        "output": "tool_a-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 25,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 5
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 26,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 6
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 27,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 28,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 29,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_b-id",
+        "name": "tool_b",
+        "description": "tool_b",
+        "status": "completed",
+        "output": "tool_b-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 30,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 6
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 31,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 7
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 32,
+      "type": "tool.pending",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "pending"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 33,
+      "type": "tool.running",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "running"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 34,
+      "type": "tool.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "tool_a-id",
+        "name": "tool_a",
+        "description": "tool_a",
+        "status": "completed",
+        "output": "tool_a-ok"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 35,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 7
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 36,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 8
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 37,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 8
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 38,
+      "type": "turn.failed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "turnId": "turn-1",
+        "status": "failed",
+        "summary": "doom loop for tool_b"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 39,
+      "type": "error",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "message": "doom loop for tool_b",
+        "kind": "doom_loop"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 40,
+      "type": "report",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "status": "failed",
+        "summary": "doom loop for tool_b",
+        "confidence": 0,
+        "stepsUsed": 0
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 41,
+      "type": "turn.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "turnId": "turn-1",
+        "status": "failed",
+        "summary": "doom loop for tool_b"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "turn_log": [
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "tool_a-id",
+            "name": "tool_a"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "tool_a-id",
+        "name": "tool_a",
+        "output": "tool_a-ok"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "tool_b-id",
+            "name": "tool_b"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "tool_b-id",
+        "name": "tool_b",
+        "output": "tool_b-ok"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "tool_a-id",
+            "name": "tool_a"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "tool_a-id",
+        "name": "tool_a",
+        "output": "tool_a-ok"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "tool_b-id",
+            "name": "tool_b"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "tool_b-id",
+        "name": "tool_b",
+        "output": "tool_b-ok"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "tool_a-id",
+            "name": "tool_a"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "tool_a-id",
+        "name": "tool_a",
+        "output": "tool_a-ok"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "tool_b-id",
+            "name": "tool_b"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "tool_b-id",
+        "name": "tool_b",
+        "output": "tool_b-ok"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "tool_a-id",
+            "name": "tool_a"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "tool_a-id",
+        "name": "tool_a",
+        "output": "tool_a-ok"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "tool_b-id",
+            "name": "tool_b"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "tool_b-id",
+        "name": "tool_b",
+        "output": "doom loop detected"
+      }
+    }
+  ],
+  "turn_status": {
+    "turn-1": "failed"
+  },
+  "session_status": {
+    "session-1": "failed"
+  },
+  "approvals": {}
+}

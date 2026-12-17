@@ -1,0 +1,250 @@
+{
+  "exchanges": [
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": [
+          {
+            "ID": "missing_tool-id",
+            "Name": "missing_tool",
+            "Arguments": {},
+            "RepairedFrom": ""
+          }
+        ],
+        "Usage": null,
+        "Done": false,
+        "EffectiveParameters": null
+      }
+    },
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "missing_tool-id",
+                "Name": "missing_tool",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "unknown tool: missing_tool\n[Analyze the error above and try a different approach.]",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "missing_tool-id",
+            "Name": "missing_tool",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "handled",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": null,
+        "Usage": null,
+        "Done": true,
+        "EffectiveParameters": null
+      }
+    }
+  ],
+  "events": [
+    {
+      "seq": 1,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 2,
+      "type": "tool.error",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "missing_tool-id",
+        "name": "missing_tool",
+        "description": "missing_tool",
+        "status": "error",
+        "error": "unknown tool: missing_tool\n[Analyze the error above and try a different approach.]"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 3,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 4,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 5,
+      "type": "agent.message",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "text": "handled"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 6,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 7,
+      "type": "report",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "status": "done",
+        "summary": "handled",
+        "confidence": 0.8,
+        "stepsUsed": 2
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 8,
+      "type": "turn.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "turnId": "turn-1",
+        "status": "done",
+        "summary": "handled"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "turn_log": [
+    {
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "missing_tool-id",
+            "name": "missing_tool"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_result",
+      "data": {
+        "call_id": "missing_tool-id",
+        "name": "missing_tool",
+        "output": "unknown tool: missing_tool\n[Analyze the error above and try a different approach.]"
+      }
+    },
+    {
+      "type": "assistant",
+      "data": {
+        "content": "handled"
+      }
+    }
+  ],
+  "turn_status": {
+    "turn-1": "completed"
+  },
+  "session_status": {
+    "session-1": "completed"
+  },
+  "approvals": {}
+}

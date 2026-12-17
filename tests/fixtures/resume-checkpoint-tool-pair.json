@@ -1,0 +1,442 @@
+{
+  "exchanges": [
+    {
+      "request": {
+        "Model": "mock/model",
+        "Messages": [
+          {
+            "Role": "system",
+            "Content": "system\n\n\u003cask-user-policy\u003e\nWhen you need clarification, a decision, missing inputs, or approval before proceeding, you MUST call the ask_user tool. Do NOT ask the user in a plain assistant message — that ends the turn without waiting for an answer.\n\nPrefer ask_user with options (and defaultOption when one choice is recommended) or form_fields for structured input. Free-text question-only is fine when choices cannot be enumerated.\n\nUse a normal message only to report progress, results, or blockers that do not require a reply to continue.\n\u003c/ask-user-policy\u003e\n\n\u003cknowledge-policy\u003e\nUse search_kb / list_kb_docs / get_kb_doc for human-curated knowledge bases bound to this agent. Relevant chapters may also be auto-injected each turn — still call tools when you need more or a different query.\n\nWhen to search_kb:\n- Need facts, procedures, or product/docs from the attached knowledge bases\n- Auto-injected snippets are insufficient or off-topic — re-query with clearer keywords\n\nWhen to list_kb_docs / get_kb_doc:\n- Browse which manuals exist, then pull a full Markdown document by doc_id\n- Prefer get_kb_doc after list_kb_docs or a search hit that names a document\n\nDo NOT:\n- Treat knowledge as Memory (preferences) or Table Store (business rows)\n- Invent doc_ids — use ids from list_kb_docs or search results\n- Dump entire knowledge bases into the reply; quote only what you need\n\u003c/knowledge-policy\u003e\n\n\u003cmemory-policy\u003e\nUse memory_update / memory_read for durable facts that should survive across sessions. Do not dump all memories into replies; call tools when needed.\n\nWhen to memory_update:\n- User states a lasting preference, correction, or \"remember this\"\n- Stable project conventions, architecture decisions, or verified project facts\n- Agent-specific working style that should persist for this agent role\n\nDo NOT memory_update:\n- One-off task details or transient progress (use todowrite)\n- Large code dumps, secrets/credentials, or file contents that can be re-read from the repo\n\nScope selection:\n- user — cross-project preferences and habits\n- project — conventions and decisions for the current project only\n- agent — facts specific to this agent role\n\nWhen to memory_read:\n- Near the start of a new session or when prior preferences may matter\n- User refers to something said earlier / \"as we discussed\"\n- Before style, architecture, or convention-sensitive decisions\n\nWriting style: short stable keys (e.g. preferred_language); one to a few factual sentences; update the same key instead of duplicating.\n\u003c/memory-policy\u003e\n\n\u003ctable-store-policy\u003e\nUse table_upsert / table_get / table_query / table_delete / table_list for queryable business rows that must survive across sessions (digests, counters, cursors, structured logs).\n\nWhen to use table_*:\n- Daily/weekly digests or automation outputs you may filter later\n- Idempotent records keyed by date or external id\n- Small structured JSON documents (not long prose)\n\nDo NOT use table_*:\n- Lasting preferences or conventions (use memory_*)\n- Long-form reports (use write to project files; store a path in the row if needed)\n- Secrets/credentials, binaries, or full mailbox dumps\n\nScopes match memory: user | project | agent. Prefer stable keys and small limits on table_query.\n\u003c/table-store-policy\u003e\n\n\u003cmcp-tool-naming\u003e\nMCP tools are exposed to you as function names: mcp_\u003cserver\u003e_\u003ctool\u003e\n- \u003cserver\u003e and \u003ctool\u003e are lowercased; non-alphanumeric characters become underscores (e.g. \"My Server!\" + \"do.thing\" → mcp_my_server_do_thing).\n- Descriptions are prefixed with [MCP:\u003cserver display name\u003e].\n- Skills or docs may mention a short tool name (e.g. echo, search). When calling, use the full mcp_* name from your tool list whose suffix matches that short name (after mcp_\u003cserver\u003e_).\n- Prefer the exact name from the tool list. Do not invent mcp_* names that are not listed.\n- If several servers expose the same short tool name, pick the server that matches the task (see [MCP:…] prefix / server slug).\n\u003c/mcp-tool-naming\u003e\n\n\u003cproject-context-policy\u003e\nFor coding tasks inside a project workspace, when the intent, conventions, entry points, or build/test commands are unclear, look for instruction files at the workspace root BEFORE exploring the codebase:\n\n- AGENTS.md — agent/team instructions and project-specific workflows (follow it first)\n- README.md — project overview, build/run commands, architecture notes\n- Also check CLAUDE.md / .cursorrules if present\n\nRead them with read_file (or delegate to explorer) and follow their conventions. Do NOT ask the user for information that is already documented there. Cite them as evidence when they drive your decisions.\n\u003c/project-context-policy\u003e\n\n\u003cruntime-environment\u003e\nOS: darwin (macOS)\nPath separator: /\nShell: sh\nSandbox backend: disabled\nNote: exec_shell runs under the OS sandbox when enabled (workspace-write by default).\n\u003c/runtime-environment\u003e\n\n\u003ccompaction-checkpoint\u003e\nprevious summary\n\u003c/compaction-checkpoint\u003e",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "hi",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "assistant",
+            "Content": "",
+            "Parts": null,
+            "ToolCalls": [
+              {
+                "ID": "call-1",
+                "Name": "write",
+                "Arguments": {},
+                "RepairedFrom": ""
+              }
+            ],
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "tool",
+            "Content": "expired (process restarted)",
+            "Parts": null,
+            "ToolCalls": [],
+            "ToolCallID": "call-1",
+            "Name": "write",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          },
+          {
+            "Role": "user",
+            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Parts": null,
+            "ToolCalls": null,
+            "ToolCallID": "",
+            "Name": "",
+            "ReasoningContent": "",
+            "ReasoningSignature": "",
+            "ReasoningRedacted": ""
+          }
+        ],
+        "Tools": [
+          {
+            "name": "search_kb",
+            "description": "Search internal knowledge bases for relevant chapter snippets.\n\n- query: search keywords or phrases (required).\n- Searches across all knowledge bases assigned to the current agent.\n- Returns matching chapter contents ranked by relevance (BM25; optional vector hybrid).",
+            "parameters": {
+              "properties": {
+                "query": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "list_kb_docs",
+            "description": "List knowledge-base documents bound to the current agent (id, title, kbId).",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "get_kb_doc",
+            "description": "Get the full Markdown content of a knowledge-base document by doc_id (from list_kb_docs).",
+            "parameters": {
+              "properties": {
+                "doc_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "doc_id"
+              ],
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "ask_user",
+            "description": "Ask the human user a question and block until they reply. REQUIRED for clarification, decisions, or missing inputs — never ask in a plain assistant message (that ends the turn without waiting).\n\n## Modes\n1. **Simple question**: just provide `question`. User types a free-text reply.\n2. **Choice**: provide `question` + `options`. User picks one or types custom text.\n   Set `defaultOption` to pre-select one.\n3. **Form**: provide `question` + `form_fields`. User fills a structured form.\n   Supported field types: text, number, select, boolean.\n\nThe user's answer is returned as the tool result.",
+            "parameters": {
+              "properties": {
+                "defaultOption": {
+                  "description": "The default selected option (must match one of the options).",
+                  "type": "string"
+                },
+                "form_fields": {
+                  "description": "Structured form fields for the user to fill in. When provided, options are ignored.",
+                  "items": {
+                    "properties": {
+                      "default": {
+                        "description": "Default value for the field."
+                      },
+                      "label": {
+                        "description": "Human-readable label displayed to the user.",
+                        "type": "string"
+                      },
+                      "name": {
+                        "description": "Field key name, used in the result JSON.",
+                        "type": "string"
+                      },
+                      "options": {
+                        "description": "Choices for 'select' type fields.",
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "placeholder": {
+                        "description": "Placeholder text for text/number fields.",
+                        "type": "string"
+                      },
+                      "required": {
+                        "description": "Whether this field is required. Default false.",
+                        "type": "boolean"
+                      },
+                      "type": {
+                        "description": "Input type. 'select' requires 'options'.",
+                        "enum": [
+                          "text",
+                          "number",
+                          "select",
+                          "boolean"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "label",
+                      "type"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "options": {
+                  "description": "Predefined choices for the user to pick from. User can also type a custom reply.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "question": {
+                  "description": "The question to ask the user. Be clear and specific.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "question"
+              ],
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "memory_update",
+            "description": "Write or update a durable memory that persists across sessions.\n\nWhen to update: user preferences/corrections, lasting project conventions, stable decisions, or when the user says \"remember\". Do NOT store one-off task details, large code dumps, secrets, file contents readable from the repo, or short-lived todos (use todowrite). Scopes: user = cross-project preferences; project = this project only; agent = this agent role only. Use a short stable key; keep content to a few factual sentences; update in place instead of duplicating.\n\nmode=set replaces content (default); mode=append appends to existing content.",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "description": "Factual memory content (one to a few sentences)",
+                  "type": "string"
+                },
+                "key": {
+                  "description": "Short stable identifier, e.g. preferred_language or api_style",
+                  "type": "string"
+                },
+                "mode": {
+                  "description": "set (default) or append",
+                  "enum": [
+                    "set",
+                    "append"
+                  ],
+                  "type": "string"
+                },
+                "scope": {
+                  "description": "Memory scope: user | project | agent",
+                  "enum": [
+                    "user",
+                    "project",
+                    "agent"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "scope",
+                "key",
+                "content"
+              ],
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "memory_read",
+            "description": "Read durable memories for the current user/project/agent.\n\nWhen to read: start of a new session, when the user refers to prior preferences/decisions, or before architecture/style choices that may already be memorized.\n\nOmit scope to search all visible scopes (user + current project + current agent). Provide key for exact lookup, and/or query for keyword search.",
+            "parameters": {
+              "properties": {
+                "key": {
+                  "description": "Exact memory key (optional)",
+                  "type": "string"
+                },
+                "query": {
+                  "description": "Keyword search over key and content (optional)",
+                  "type": "string"
+                },
+                "scope": {
+                  "description": "Optional filter: user | project | agent",
+                  "enum": [
+                    "user",
+                    "project",
+                    "agent"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "riskLevel": "low"
+          },
+          {
+            "name": "recall_tool_result",
+            "description": "Recall the full durable output of a prior tool call from the turn log.\n\nUse when compaction pruned or truncated a tool result in the LLM context but you still need the original text. Does not inject into context automatically — returns the text as this tool's result.\n\nProvide call_id from the original tool invocation. turn_id is optional (defaults to the current turn); when not found, searches earlier non-nested turns in the session.\n\nLimitation: output is capped at runtime.tools.max_output_chars at execute time; ingest-truncated results cannot be recovered beyond that cap.",
+            "parameters": {
+              "properties": {
+                "call_id": {
+                  "description": "Tool call id to recall (required)",
+                  "type": "string"
+                },
+                "turn_id": {
+                  "description": "Turn id containing the tool result (optional; defaults to current turn)",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "call_id"
+              ],
+              "type": "object"
+            },
+            "riskLevel": "low"
+          }
+        ],
+        "ToolChoice": "",
+        "GenParams": null
+      },
+      "response": {
+        "Content": "resumed",
+        "ReasoningContent": "",
+        "ReasoningSignature": "",
+        "ReasoningRedacted": "",
+        "ToolCalls": null,
+        "Usage": null,
+        "Done": true,
+        "EffectiveParameters": null
+      }
+    }
+  ],
+  "events": [
+    {
+      "seq": 1,
+      "type": "tool.error",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "callId": "call-1",
+        "name": "write",
+        "status": "error",
+        "error": "expired (process restarted)"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 2,
+      "type": "turn.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "turnId": "turn-1",
+        "agentId": "agent-1",
+        "goal": "hi"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 3,
+      "type": "user.message",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "content": "hi"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 4,
+      "type": "step.started",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 5,
+      "type": "agent.message",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "text": "resumed"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 6,
+      "type": "step.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "step": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 7,
+      "type": "report",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "status": "done",
+        "summary": "resumed",
+        "confidence": 0.8,
+        "stepsUsed": 1
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 8,
+      "type": "turn.ended",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "turnId": "turn-1",
+        "status": "done",
+        "summary": "resumed"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    },
+    {
+      "seq": 9,
+      "type": "session.completed",
+      "sessionId": "session-1",
+      "turnId": "turn-1",
+      "payload": {
+        "summary": "resumed",
+        "status": "done"
+      },
+      "createdAt": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "turn_log": [
+    {
+      "turnId": "turn-1",
+      "type": "user",
+      "data": {
+        "content": "hi"
+      }
+    },
+    {
+      "turnId": "turn-1",
+      "type": "assistant",
+      "data": {
+        "tool_calls": [
+          {
+            "arguments": {},
+            "id": "call-1",
+            "name": "write"
+          }
+        ]
+      }
+    },
+    {
+      "turnId": "turn-1",
+      "type": "tool_result",
+      "data": {
+        "call_id": "call-1",
+        "name": "write",
+        "output": "expired (process restarted)"
+      }
+    },
+    {
+      "turnId": "turn-1",
+      "type": "assistant",
+      "data": {
+        "content": "resumed"
+      }
+    }
+  ],
+  "turn_status": {
+    "turn-1": "completed"
+  },
+  "session_status": {
+    "session-1": "completed"
+  },
+  "approvals": {}
+}

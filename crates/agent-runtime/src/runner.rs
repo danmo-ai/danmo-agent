@@ -1,0 +1,2174 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use futures::FutureExt;
+use llm_types::{
+    ChatRequest, ChatResponse, ContentPart, Message, ReasoningReplay, Role, Tool, ToolCall,
+    ToolChoice,
+};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+pub const MAX_STEPS_PROMPT: &str = r#"<system-reminder>
+CRITICAL - MAXIMUM STEPS REACHED
+
+This agent has reached its maximum step limit. Tools are NO LONGER available.
+
+STRICT REQUIREMENTS:
+1. Do NOT attempt any more tool calls
+2. MUST provide a text-only response summarizing what was accomplished
+3. List any remaining tasks that were NOT completed
+4. Recommend what the user should do next
+
+This is your FINAL response for this turn.
+</system-reminder>"#;
+const TOOL_ERROR_HINT: &str = "\n[Analyze the error above and try a different approach.]";
+const READ_SKILL_PRUNE_MARKER: &str = "[read_skill result truncated by context compaction";
+const READ_SKILL_PRUNE_PLACEHOLDER: &str = "[read_skill result truncated by context compaction — original text omitted. Call read_skill again with the same path if you still need it.]";
+const DEFAULT_MAX_TOOL_OUTPUT_CHARS: usize = 50_000;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelContextLimit {
+    pub model: String,
+    pub context_window: u64,
+    pub max_output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelGenerationParams {
+    pub model: String,
+    pub max_tokens: Option<u64>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub stop: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    pub doom_loop_threshold: usize,
+    pub max_steps: usize,
+    pub max_llm_failures: usize,
+    pub max_tool_output_chars: usize,
+    pub auto_approve: bool,
+    pub interactive_permissions: bool,
+    pub compaction_enabled: bool,
+    pub compaction_trigger_ratio: f64,
+    pub compaction_low_water_ratio: f64,
+    pub tool_truncate_chars: usize,
+    pub keep_recent_tool_steps: usize,
+    pub context_window: u64,
+    pub max_output_tokens: u64,
+    pub model_limits: Vec<ModelContextLimit>,
+    pub model_generation: Vec<ModelGenerationParams>,
+}
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            doom_loop_threshold: 10,
+            max_steps: 200,
+            max_llm_failures: 3,
+            max_tool_output_chars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            auto_approve: false,
+            interactive_permissions: false,
+            compaction_enabled: false,
+            compaction_trigger_ratio: 0.85,
+            compaction_low_water_ratio: 0.5,
+            tool_truncate_chars: 8192,
+            keep_recent_tool_steps: 3,
+            context_window: 128_000,
+            max_output_tokens: 8192,
+            model_limits: Vec::new(),
+            model_generation: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TurnContext {
+    pub session_id: String,
+    pub turn_id: String,
+    pub agent_id: String,
+    pub model: String,
+    pub max_steps: usize,
+    pub messages: Vec<Message>,
+    pub tools: Vec<Tool>,
+    pub turn_context: String,
+    pub steers: Option<Arc<dyn SteerSource>>,
+    pub active_skills: Vec<agent_core::SkillDescriptor>,
+    pub skill_tools_active: bool,
+    pub plan_mode: bool,
+    pub tool_context: agent_core::ToolContext,
+}
+impl TurnContext {
+    pub fn minimal(model: &str) -> Self {
+        Self {
+            session_id: "session-1".into(),
+            turn_id: "turn-1".into(),
+            agent_id: "agent-1".into(),
+            model: model.into(),
+            max_steps: 5,
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            turn_context:
+                "Current time: <normalized>)\nWorking directory: <normalized>Model: mock/model"
+                    .into(),
+            steers: None,
+            active_skills: vec![],
+            skill_tools_active: false,
+            plan_mode: false,
+            tool_context: agent_core::ToolContext::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunReport {
+    pub status: String,
+    pub summary: String,
+    pub confidence: f64,
+    pub steps_used: usize,
+    pub max_prompt_tokens: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("context canceled")]
+    Cancelled,
+    #[error("{0}")]
+    Llm(String),
+    #[error("{0}")]
+    Tool(String),
+}
+
+#[async_trait]
+pub trait ChatProvider: Send + Sync {
+    async fn chat(
+        &self,
+        request: ChatRequest,
+        cancellation: CancellationToken,
+    ) -> Result<ChatResponse, RunError>;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolResult {
+    pub content: String,
+    pub parts: Vec<ContentPart>,
+    pub meta: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolApprovalRequirement {
+    pub reason: String,
+    pub domain: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalOutcome {
+    pub approved: bool,
+    pub scope: String,
+}
+
+#[async_trait]
+pub trait ToolHandler: Send + Sync {
+    fn name(&self) -> &str;
+    fn approval_requirement(
+        &self,
+        _arguments: &Value,
+        _context: &agent_core::ToolContext,
+    ) -> Option<ToolApprovalRequirement> {
+        None
+    }
+    fn describe(&self, _arguments: &Value) -> String {
+        self.name().into()
+    }
+    fn schema(&self) -> Tool;
+    fn risk_high(&self) -> bool {
+        false
+    }
+    fn classification(&self) -> agent_core::ToolClassification {
+        agent_core::ToolClassification::default()
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: &agent_core::ToolContext,
+        cancellation: CancellationToken,
+    ) -> Result<ToolResult, RunError>;
+}
+
+#[derive(Default)]
+pub struct ToolRegistry {
+    handlers: BTreeMap<String, Arc<dyn ToolHandler>>,
+    order: Vec<String>,
+}
+impl ToolRegistry {
+    pub fn register(&mut self, handler: Arc<dyn ToolHandler>) {
+        let name = handler.name().to_owned();
+        if !self.handlers.contains_key(&name) {
+            self.order.push(name.clone());
+        }
+        self.handlers.insert(name, handler);
+    }
+    pub fn get(&self, name: &str) -> Option<Arc<dyn ToolHandler>> {
+        self.handlers.get(name).cloned()
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        self.handlers.contains_key(name)
+    }
+    pub fn retain_plan_mode(&mut self) {
+        self.handlers
+            .retain(|_, handler| handler.classification().plan_allowed());
+        let handlers = &self.handlers;
+        self.order.retain(|name| handlers.contains_key(name));
+    }
+    pub fn schemas(&self) -> Vec<Tool> {
+        self.order
+            .iter()
+            .filter_map(|name| self.handlers.get(name))
+            .map(|handler| handler.schema())
+            .collect()
+    }
+}
+
+#[async_trait]
+pub trait ApprovalHandler: Send + Sync {
+    async fn create_approval(&self, tool: &str, description: &str) -> Result<String, RunError>;
+    async fn wait_approval(
+        &self,
+        approval_id: &str,
+        cancellation: CancellationToken,
+    ) -> Result<bool, RunError>;
+    async fn wait_approval_outcome(
+        &self,
+        approval_id: &str,
+        cancellation: CancellationToken,
+    ) -> Result<ApprovalOutcome, RunError> {
+        let approved = self.wait_approval(approval_id, cancellation).await?;
+        Ok(ApprovalOutcome {
+            approved,
+            scope: "once".into(),
+        })
+    }
+}
+
+pub trait EventSink: Send + Sync {
+    fn publish(&self, session_id: &str, turn_id: &str, typ: &str, payload: Value);
+    /// Recovery scans persisted stream events for a session. Stores that do not
+    /// retain readable events fall back to turn-log-only recovery.
+    fn events_since(&self, _session_id: &str) -> Vec<Value> {
+        Vec::new()
+    }
+}
+pub trait TurnLog: Send + Sync {
+    fn append(&self, typ: &str, data: Value);
+}
+pub trait ToolResultObserver: Send + Sync {
+    fn observe(
+        &self,
+        context: &agent_core::ToolContext,
+        tool_name: &str,
+        arguments: &Value,
+        result: &ToolResult,
+    );
+}
+pub trait SteerSource: Send + Sync {
+    fn claim(&self) -> Vec<Message>;
+}
+
+pub struct TurnRunner {
+    pub provider: Arc<dyn ChatProvider>,
+    pub stream: Arc<dyn EventSink>,
+    pub log: Arc<dyn TurnLog>,
+    pub registry: ToolRegistry,
+    pub approval: Option<Arc<dyn ApprovalHandler>>,
+    pub observer: Option<Arc<dyn ToolResultObserver>>,
+}
+
+impl TurnRunner {
+    pub async fn run(
+        &self,
+        mut context: TurnContext,
+        config: RunConfig,
+        cancellation: CancellationToken,
+    ) -> Result<RunReport, RunError> {
+        let max_steps = if context.max_steps == 0 {
+            config.max_steps
+        } else {
+            context.max_steps
+        };
+        let tools = if context.tools.is_empty() {
+            self.registry.schemas()
+        } else {
+            context.tools.clone()
+        };
+        if context.skill_tools_active {
+            for skill in &context.active_skills {
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "capability.activated",
+                    json!({"name":skill.name,"kind":"skill"}),
+                );
+            }
+        }
+        let mut final_report = None;
+        let mut max_prompt_tokens = 0;
+        let mut last_actual_tokens = 0;
+        let mut est_sent_tokens = 0;
+        let mut failures = 0;
+        let mut doom = DoomState::default();
+
+        for step in 1..=max_steps {
+            if cancellation.is_cancelled() {
+                return Err(RunError::Cancelled);
+            }
+            if config.compaction_enabled && step > 1 {
+                context.messages = compact_messages(
+                    context.messages,
+                    &config,
+                    last_actual_tokens,
+                    est_sent_tokens,
+                    &context.model,
+                );
+            }
+            let last_step = step == max_steps;
+            if last_step {
+                context.messages.push(Message::user(MAX_STEPS_PROMPT));
+                self.log.append("user", json!({"content":MAX_STEPS_PROMPT}));
+            }
+            est_sent_tokens = estimate_turn_tokens(&context.messages);
+            self.stream.publish(
+                &context.session_id,
+                &context.turn_id,
+                "step.started",
+                json!({"step":step}),
+            );
+            let mut request = ChatRequest {
+                messages: append_call_time_context(
+                    context.messages.clone(),
+                    &context.turn_context,
+                    context.plan_mode,
+                ),
+                tools: tools.clone(),
+                tool_choice: if last_step {
+                    Some(ToolChoice::None)
+                } else {
+                    None
+                },
+                ..Default::default()
+            };
+            if let Some(generation) = model_generation(&config, &context.model) {
+                request.max_tokens = generation.max_tokens;
+                request.temperature = generation.temperature;
+                request.top_p = generation.top_p;
+                request.frequency_penalty = generation.frequency_penalty;
+                request.presence_penalty = generation.presence_penalty;
+                request.stop = generation.stop.clone();
+            }
+            let response = self.provider.chat(request, cancellation.clone()).await;
+            let response = match response {
+                Ok(response) => response,
+                Err(RunError::Cancelled) => return Err(RunError::Cancelled),
+                Err(error) => {
+                    if cancellation.is_cancelled() {
+                        return Err(RunError::Cancelled);
+                    }
+                    failures += 1;
+                    let message = error.to_string();
+                    self.stream.publish(
+                        &context.session_id,
+                        &context.turn_id,
+                        "error",
+                        json!({"message":message,"kind":"llm"}),
+                    );
+                    if failures >= config.max_llm_failures {
+                        final_report = Some(RunReport {
+                            status: "failed".into(),
+                            summary: format!(
+                                "LLM call failed {failures} times in a row: {message}"
+                            ),
+                            confidence: 0.2,
+                            steps_used: step,
+                            max_prompt_tokens,
+                        });
+                        self.stream.publish(
+                            &context.session_id,
+                            &context.turn_id,
+                            "step.ended",
+                            json!({"step":step}),
+                        );
+                        break;
+                    }
+                    let retry = format!(
+                        "[System: LLM call failed — {message}. Please retry or respond in text.]"
+                    );
+                    context.messages.push(Message::user(&retry));
+                    self.log.append("user", json!({"content":retry}));
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return Err(RunError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_secs(failures as u64 * 2)) => {}
+                    }
+                    continue;
+                }
+            };
+            failures = 0;
+            if let Some(usage) = &response.usage {
+                max_prompt_tokens = max_prompt_tokens.max(usage.input_tokens);
+                if usage.input_tokens > 0 {
+                    last_actual_tokens = usage.input_tokens;
+                }
+                self.stream.publish(&context.session_id, &context.turn_id, "llm.usage", json!({
+                    "promptTokens":usage.input_tokens,"completionTokens":usage.output_tokens,"totalTokens":usage.total_tokens,
+                    "cacheReadTokens":usage.cache_read_tokens,"cacheCreationTokens":usage.cache_write_tokens,
+                    "model":context.model,"agentId":context.agent_id,
+                }));
+            }
+            if response.tool_calls.is_empty() {
+                if !response.reasoning.is_empty() {
+                    self.stream.publish(
+                        &context.session_id,
+                        &context.turn_id,
+                        "agent.thinking",
+                        json!({"text":response.reasoning}),
+                    );
+                }
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "agent.message",
+                    json!({"text":response.content}),
+                );
+                context.messages.push(Message::assistant(&response.content));
+                self.log
+                    .append("assistant", json!({"content":response.content}));
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "step.ended",
+                    json!({"step":step}),
+                );
+                let before = context.messages.len();
+                let messages = std::mem::take(&mut context.messages);
+                context.messages = self.apply_soft_steers(&context, messages);
+                if context.messages.len() > before && !last_step {
+                    continue;
+                }
+                final_report = Some(RunReport {
+                    status: "done".into(),
+                    summary: response.content.clone(),
+                    confidence: 0.8,
+                    steps_used: step,
+                    max_prompt_tokens,
+                });
+                break;
+            }
+            if !response.reasoning.is_empty() {
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "agent.thinking",
+                    json!({"text":response.reasoning}),
+                );
+            }
+            if !response.content.is_empty() {
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "agent.message",
+                    json!({"text":response.content}),
+                );
+            }
+            for call in &response.tool_calls {
+                if let Some(raw) = &call.repaired_from {
+                    self.stream.publish(
+                        &context.session_id,
+                        &context.turn_id,
+                        "tool.args_repaired",
+                        json!({"callId":call.id,"name":call.name,"rawArguments":raw}),
+                    );
+                }
+            }
+            let mut assistant = Message::new(Role::Assistant, text_parts(&response.content));
+            assistant.tool_calls = response.tool_calls.clone();
+            assistant.reasoning = Some(ReasoningReplay {
+                text: nonempty(&response.reasoning),
+                signature: response.reasoning_signature.clone(),
+                redacted: response.redacted_reasoning.clone(),
+            });
+            context.messages.push(assistant.clone());
+            self.log.append("assistant", assistant_log(&assistant));
+            let (results, doom_summary) = self
+                .run_tool_batch(
+                    &context,
+                    &config,
+                    response.tool_calls.clone(),
+                    &mut doom,
+                    cancellation.clone(),
+                )
+                .await?;
+            context.messages.extend(results);
+            if let Some(summary) = doom_summary {
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "step.ended",
+                    json!({"step":step}),
+                );
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "turn.failed",
+                    json!({"turnId":context.turn_id,"status":"failed","summary":summary}),
+                );
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "error",
+                    json!({"message":summary,"kind":"doom_loop"}),
+                );
+                final_report = Some(RunReport {
+                    status: "failed".into(),
+                    summary,
+                    confidence: 0.0,
+                    steps_used: 0,
+                    max_prompt_tokens,
+                });
+                break;
+            }
+            let messages = std::mem::take(&mut context.messages);
+            context.messages = self.apply_soft_steers(&context, messages);
+            self.stream.publish(
+                &context.session_id,
+                &context.turn_id,
+                "step.ended",
+                json!({"step":step}),
+            );
+        }
+        let report = final_report.unwrap_or(RunReport {
+            status: "failed".into(),
+            summary: "max steps reached".into(),
+            confidence: 0.3,
+            steps_used: 0,
+            max_prompt_tokens,
+        });
+        self.stream.publish(
+            &context.session_id,
+            &context.turn_id,
+            "report",
+            report_json(&report),
+        );
+        self.stream.publish(
+            &context.session_id,
+            &context.turn_id,
+            "turn.ended",
+            json!({"turnId":context.turn_id,"status":report.status,"summary":report.summary}),
+        );
+        Ok(report)
+    }
+
+    fn apply_soft_steers(&self, context: &TurnContext, mut messages: Vec<Message>) -> Vec<Message> {
+        let Some(steers) = &context.steers else {
+            return messages;
+        };
+        for message in steers.claim() {
+            let content = message.text_content();
+            let attachments = user_message_attachments(&message);
+            messages.push(message);
+            self.log.append("user", json!({"content":content}));
+            let mut payload = json!({"content":content});
+            if !attachments.is_empty() {
+                payload["attachments"] = Value::Array(attachments);
+            }
+            self.stream.publish(
+                &context.session_id,
+                &context.turn_id,
+                "user.message",
+                payload,
+            );
+        }
+        messages
+    }
+
+    async fn run_tool_batch(
+        &self,
+        context: &TurnContext,
+        config: &RunConfig,
+        calls: Vec<ToolCall>,
+        doom: &mut DoomState,
+        cancellation: CancellationToken,
+    ) -> Result<(Vec<Message>, Option<String>), RunError> {
+        let all_calls = calls.clone();
+        let mut slots: Vec<Arc<tokio::sync::Mutex<ToolSlot>>> = Vec::new();
+        let mut doom_summary = None;
+        let mut calls = calls.into_iter();
+        while let Some(call) = calls.next() {
+            if cancellation.is_cancelled() {
+                let _ = self.close_missing_tool_calls(context, &all_calls, &BTreeSet::new());
+                return Err(RunError::Cancelled);
+            }
+            let mut slot = ToolSlot::new(call.clone());
+            if let Some(handler) = self.registry.get(&call.name) {
+                slot.describe = handler.describe(&call.arguments);
+                slot.handler = Some(handler.clone());
+            }
+            if doom.track(&call.name, &slot.describe, config.doom_loop_threshold) {
+                slot.content = "doom loop detected".into();
+                slot.done = true;
+                slot.doom = true;
+                doom_summary = Some(format!("doom loop for {}", call.name));
+                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                for call in calls.by_ref() {
+                    let mut cancelled = ToolSlot::new(call.clone());
+                    if let Some(handler) = self.registry.get(&call.name) {
+                        cancelled.describe = handler.describe(&call.arguments);
+                    }
+                    cancelled.content = "cancelled".into();
+                    cancelled.err_label = "cancelled".into();
+                    cancelled.done = true;
+                    slots.push(Arc::new(tokio::sync::Mutex::new(cancelled)));
+                }
+                break;
+            }
+            if let Some(handler) = slot.handler.clone() {
+                let classification = handler.classification();
+                if context.plan_mode && !classification.plan_allowed() {
+                    slot.content = format!("tool {} is not allowed in plan mode", call.name);
+                    slot.err_label = "plan mode denied".into();
+                    slot.done = true;
+                    slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                    continue;
+                }
+                let approval_policy =
+                    handler.approval_requirement(&call.arguments, &context.tool_context);
+                let policy_auto_allows = approval_policy
+                    .as_ref()
+                    .is_some_and(|request| request.reason == "auto_allow");
+                let approval_required = if policy_auto_allows {
+                    false
+                } else {
+                    approval_policy.is_some()
+                        || handler.risk_high()
+                        || classification.requires_approval()
+                };
+                let mut approved_scope = String::new();
+                let mut approved_via_gate = false;
+                let non_auto_reason = approval_policy.as_ref().is_some_and(|request| {
+                    matches!(
+                        request.reason.as_str(),
+                        "dangerous_command" | "unsandboxed" | "desktop_control" | "desktop_sandbox"
+                    )
+                });
+                let mut skipped_approval =
+                    (!config.interactive_permissions || config.auto_approve) && !non_auto_reason;
+                if config.interactive_permissions
+                    && (!config.auto_approve || non_auto_reason)
+                    && approval_required
+                {
+                    if let Some(approval) = &self.approval {
+                        let default_reason = if classification.kind
+                            == agent_core::ToolKind::External
+                            || call.name.starts_with("mcp_")
+                        {
+                            "external".to_string()
+                        } else if handler.risk_high() {
+                            "high_risk".to_string()
+                        } else {
+                            format!("tool_kind:{}", classification.kind.as_str())
+                        };
+                        let (reason, domain, description) = match &approval_policy {
+                            Some(request) => {
+                                let description = if request.reason == "network_domain"
+                                    && !request.domain.is_empty()
+                                {
+                                    format!("allow domain {} — {}", request.domain, slot.describe)
+                                } else if request.reason == "network" {
+                                    format!(
+                                        "full outbound network (deny mode escape) — {}",
+                                        slot.describe
+                                    )
+                                } else {
+                                    slot.describe.clone()
+                                };
+                                (request.reason.clone(), request.domain.clone(), description)
+                            }
+                            None => (default_reason, String::new(), slot.describe.clone()),
+                        };
+                        let scope_options = if matches!(
+                            reason.as_str(),
+                            "dangerous_command" | "unsandboxed" | "rule_deny" | "mode_deny"
+                        ) || (reason == "network_domain"
+                            && domain.is_empty())
+                        {
+                            vec!["once"]
+                        } else {
+                            vec!["once", "session"]
+                        };
+                        let id = match approval.create_approval(&call.name, &description).await {
+                            Ok(id) => id,
+                            Err(error) => {
+                                slot.content = format!(
+                                    "approval could not be persisted: {error}{TOOL_ERROR_HINT}"
+                                );
+                                slot.err_label = "approval persist failed".into();
+                                slot.done = true;
+                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                continue;
+                            }
+                        };
+                        if approval_policy.is_some() {
+                            let mut payload = serde_json::Map::new();
+                            payload.insert("approvalId".into(), json!(id));
+                            payload.insert("callId".into(), json!(call.id));
+                            payload.insert("tool".into(), json!(call.name));
+                            payload.insert("description".into(), json!(description));
+                            payload.insert("reason".into(), json!(reason));
+                            if !domain.is_empty() {
+                                payload.insert("domain".into(), json!(domain));
+                            }
+                            payload.insert("scopeOptions".into(), json!(scope_options));
+                            self.stream.publish(
+                                &context.session_id,
+                                &context.turn_id,
+                                "permission.ask",
+                                Value::Object(payload),
+                            );
+                        } else {
+                            self.stream.publish(&context.session_id, &context.turn_id, "permission.ask", json!({
+                                "approvalId":id,"callId":call.id,"tool":call.name,"description":description,
+                                "reason":reason,"scopeOptions":scope_options,
+                            }));
+                        }
+                        match approval
+                            .wait_approval_outcome(&id, cancellation.clone())
+                            .await
+                        {
+                            Ok(outcome) if outcome.approved => {
+                                approved_via_gate = true;
+                                approved_scope = if outcome.scope.is_empty() {
+                                    "once".into()
+                                } else {
+                                    outcome.scope
+                                };
+                            }
+                            Ok(_) => {
+                                slot.content = "User rejected this tool call. Do not retry the same command; choose a safer alternative or ask the user.".into();
+                                slot.content.push_str(TOOL_ERROR_HINT);
+                                slot.err_label = "approval rejected".into();
+                                slot.done = true;
+                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                continue;
+                            }
+                            Err(error) => {
+                                if cancellation.is_cancelled()
+                                    || matches!(error, RunError::Cancelled)
+                                {
+                                    slot.content = "cancelled".into();
+                                    slot.err_label = "cancelled".into();
+                                    slot.done = true;
+                                    slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                    let committed =
+                                        self.commit_tool_results(context, slots.clone()).await;
+                                    let _ = self.close_unfinished_with_messages(
+                                        context, &all_calls, &committed,
+                                    );
+                                    return Err(RunError::Cancelled);
+                                }
+                                slot.content =
+                                    format!("approval wait failed: {error}{TOOL_ERROR_HINT}");
+                                slot.err_label = "approval wait failed".into();
+                                slot.done = true;
+                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                continue;
+                            }
+                        }
+                    } else {
+                        slot.content =
+                            "permission ask required but approval gate unavailable".into();
+                        slot.content.push_str(TOOL_ERROR_HINT);
+                        slot.err_label = "approval unavailable".into();
+                        slot.done = true;
+                        slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                        continue;
+                    }
+                } else if approval_required
+                    && (skipped_approval || (!config.interactive_permissions && non_auto_reason))
+                {
+                    approved_via_gate = true;
+                    approved_scope = "once".into();
+                }
+                let _ = &mut skipped_approval;
+                if approved_via_gate {
+                    if let Some(request) = &approval_policy {
+                        if request.reason == "network" {
+                            slot.network_approved = true;
+                        } else if request.reason == "network_domain" && !request.domain.is_empty() {
+                            slot.approved_domain = request.domain.clone();
+                        }
+                        slot.approval_scope = if approved_scope.is_empty() {
+                            "once".into()
+                        } else {
+                            approved_scope
+                        };
+                    }
+                }
+                slot.args = call.arguments.clone();
+                slot.exec = true;
+            } else {
+                slot.content = format!("unknown tool: {}{}", call.name, TOOL_ERROR_HINT);
+                slot.done = true;
+            }
+            slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+        }
+
+        for slot in &slots {
+            let execute = { slot.lock().await.exec && slot.lock().await.call.name == "ask_user" };
+            if execute {
+                self.publish_tool_start(context, slot).await;
+                if let Err(error) = self
+                    .execute_tool_slot(context, config, slot, cancellation.clone())
+                    .await
+                {
+                    let committed = self.commit_tool_results(context, slots.clone()).await;
+                    let _ = self.close_unfinished_with_messages(context, &all_calls, &committed);
+                    return Err(error);
+                }
+            }
+        }
+        for slot in &slots {
+            let execute = { slot.lock().await.exec && slot.lock().await.call.name != "ask_user" };
+            if execute {
+                self.publish_tool_start(context, slot).await;
+            }
+        }
+        let executions: Vec<_> = slots
+            .iter()
+            .filter(|slot| {
+                slot.try_lock().expect("tool slot lock").exec
+                    && slot.try_lock().expect("tool slot lock").call.name != "ask_user"
+            })
+            .map(|slot| self.execute_tool_slot(context, config, slot, cancellation.clone()))
+            .collect();
+        let results = futures::future::join_all(executions).await;
+        let cancelled = results
+            .iter()
+            .any(|result| matches!(result, Err(RunError::Cancelled)));
+        let messages = self.commit_tool_results(context, slots).await;
+        if cancellation.is_cancelled() || cancelled {
+            let _ = self.close_unfinished_with_messages(context, &all_calls, &messages);
+            return Err(RunError::Cancelled);
+        }
+        Ok((messages, doom_summary))
+    }
+
+    async fn execute_tool_slot(
+        &self,
+        context: &TurnContext,
+        config: &RunConfig,
+        slot: &Arc<tokio::sync::Mutex<ToolSlot>>,
+        cancellation: CancellationToken,
+    ) -> Result<(), RunError> {
+        let mut slot = slot.lock().await;
+        let handler = slot.handler.as_ref().expect("executable handler");
+        let mut tool_context = context.tool_context.clone();
+        tool_context.call_id = slot.call.id.clone();
+        tool_context.network_approved = slot.network_approved;
+        tool_context.approved_domain = slot.approved_domain.clone();
+        tool_context.approval_scope = slot.approval_scope.clone();
+        let execution = std::panic::AssertUnwindSafe(handler.execute(
+            slot.args.clone(),
+            &tool_context,
+            cancellation.clone(),
+        ))
+        .catch_unwind()
+        .await;
+        let result = match execution {
+            Ok(result) => result,
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|value| value.to_string()))
+                    .unwrap_or_else(|| "unknown panic".into());
+                slot.finish_error(
+                    format!("panic: {message}"),
+                    limit_tool_output(
+                        &format!("tool panicked: {message}{TOOL_ERROR_HINT}"),
+                        config.max_tool_output_chars,
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        match result {
+            Ok(mut result) => {
+                if slot.call.name != "ask_user" {
+                    result.content =
+                        limit_tool_output(&result.content, config.max_tool_output_chars);
+                }
+                slot.set_result(result);
+                Ok(())
+            }
+            Err(error) if matches!(error, RunError::Cancelled) || cancellation.is_cancelled() => {
+                slot.finish_error("cancelled".into(), format!("cancelled{TOOL_ERROR_HINT}"));
+                Err(RunError::Cancelled)
+            }
+            Err(error) => {
+                let text = error.to_string();
+                slot.finish_error(
+                    text.clone(),
+                    limit_tool_output(
+                        &format!("{text}{TOOL_ERROR_HINT}"),
+                        config.max_tool_output_chars,
+                    ),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn publish_tool_start(
+        &self,
+        context: &TurnContext,
+        slot: &Arc<tokio::sync::Mutex<ToolSlot>>,
+    ) {
+        let slot = slot.lock().await;
+        for (typ, status) in [("tool.pending", "pending"), ("tool.running", "running")] {
+            let mut payload = json!({"callId":slot.call.id,"name":slot.call.name,"status":status});
+            if !slot.describe.is_empty() {
+                payload["description"] = json!(slot.describe);
+            }
+            if slot
+                .call
+                .arguments
+                .as_object()
+                .is_some_and(|arguments| !arguments.is_empty())
+            {
+                payload["input"] = slot.call.arguments.clone();
+            }
+            self.stream
+                .publish(&context.session_id, &context.turn_id, typ, payload);
+        }
+    }
+
+    async fn commit_tool_results(
+        &self,
+        context: &TurnContext,
+        slots: Vec<Arc<tokio::sync::Mutex<ToolSlot>>>,
+    ) -> Vec<Message> {
+        let mut messages = vec![];
+        for slot in slots {
+            let slot = slot.lock().await;
+            if !slot.done {
+                continue;
+            }
+            if !slot.err_label.is_empty() {
+                let mut payload =
+                    json!({"callId":slot.call.id,"name":slot.call.name,"status":"error"});
+                if !slot.describe.is_empty() {
+                    payload["description"] = json!(slot.describe);
+                }
+                if !slot.err_label.is_empty() {
+                    payload["error"] = json!(slot.err_label);
+                }
+                self.stream
+                    .publish(&context.session_id, &context.turn_id, "tool.error", payload);
+            } else if slot.exec && !slot.doom {
+                let mut payload = json!({
+                    "callId":slot.call.id,"name":slot.call.name,"status":"completed",
+                });
+                if !slot.describe.is_empty() {
+                    payload["description"] = json!(slot.describe);
+                }
+                if !slot.content.is_empty() {
+                    payload["output"] = json!(slot.content);
+                }
+                self.stream.publish(
+                    &context.session_id,
+                    &context.turn_id,
+                    "tool.completed",
+                    payload,
+                );
+                if let Some(observer) = &self.observer {
+                    let mut tool_context = context.tool_context.clone();
+                    tool_context.call_id = slot.call.id.clone();
+                    observer.observe(
+                        &tool_context,
+                        &slot.call.name,
+                        &slot.call.arguments,
+                        &slot.result,
+                    );
+                }
+            } else if !slot.doom {
+                let mut payload =
+                    json!({"callId":slot.call.id,"name":slot.call.name,"status":"error"});
+                if !slot.describe.is_empty() {
+                    payload["description"] = json!(slot.describe);
+                }
+                let error = truncate(&slot.content, 200);
+                if !error.is_empty() {
+                    payload["error"] = json!(error);
+                }
+                self.stream
+                    .publish(&context.session_id, &context.turn_id, "tool.error", payload);
+            }
+            let mut message = tool_result_message(
+                &slot.call.id,
+                &slot.call.name,
+                &slot.content,
+                &slot.result.parts,
+            );
+            message.name = Some(slot.call.name.clone());
+            let data = json!({"call_id":slot.call.id,"name":slot.call.name,"output":slot.content});
+            self.log.append("tool_result", data);
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn close_unfinished_with_messages(
+        &self,
+        context: &TurnContext,
+        calls: &[ToolCall],
+        completed: &[Message],
+    ) -> Vec<Message> {
+        let done: BTreeSet<String> = completed
+            .iter()
+            .filter_map(|message| message.tool_call_id.clone())
+            .collect();
+        self.close_missing_tool_calls(context, calls, &done)
+    }
+
+    fn close_missing_tool_calls(
+        &self,
+        context: &TurnContext,
+        calls: &[ToolCall],
+        done: &BTreeSet<String>,
+    ) -> Vec<Message> {
+        let mut messages = vec![];
+        for call in calls {
+            if done.contains(&call.id) {
+                continue;
+            }
+            let describe = self
+                .registry
+                .get(&call.name)
+                .map(|handler| handler.describe(&call.arguments))
+                .unwrap_or_else(|| call.name.clone());
+            self.stream.publish(&context.session_id, &context.turn_id, "tool.error", json!({
+                "callId":call.id,"name":call.name,"description":describe,"status":"error","error":"cancelled",
+            }));
+            let mut message = Message::tool(&call.id, "cancelled");
+            message.name = Some(call.name.clone());
+            self.log.append(
+                "tool_result",
+                json!({"call_id":call.id,"name":call.name,"output":"cancelled"}),
+            );
+            messages.push(message);
+        }
+        messages
+    }
+}
+
+#[derive(Debug, Default)]
+struct DoomState {
+    last_key: String,
+    streak: usize,
+    patterns: Vec<String>,
+}
+impl DoomState {
+    fn track(&mut self, tool: &str, describe: &str, threshold: usize) -> bool {
+        let description = if describe.len() > 200 {
+            &describe[..truncate_utf8(describe, 200)]
+        } else {
+            describe
+        };
+        let key = format!("{tool}\0{description}");
+        if self.last_key == key {
+            self.streak += 1;
+        } else {
+            self.last_key = key.clone();
+            self.streak = 1;
+        }
+        self.patterns.push(key);
+        if self.patterns.len() > 8 {
+            self.patterns.remove(0);
+        }
+        self.streak >= threshold || alternating_loop(&self.patterns, threshold)
+    }
+}
+fn alternating_loop(patterns: &[String], threshold: usize) -> bool {
+    if threshold < 2 || patterns.len() < threshold * 2 {
+        return false;
+    }
+    let a = &patterns[patterns.len() - 1];
+    let b = &patterns[patterns.len() - 2];
+    if a == b {
+        return false;
+    }
+    let mut count = 0;
+    for (offset, value) in patterns.iter().rev().enumerate() {
+        let expected = if offset % 2 == 0 { a } else { b };
+        if value != expected {
+            break;
+        }
+        count += 1;
+    }
+    count >= (threshold * 2).max(8)
+}
+
+struct ToolSlot {
+    call: ToolCall,
+    handler: Option<Arc<dyn ToolHandler>>,
+    describe: String,
+    args: Value,
+    network_approved: bool,
+    approved_domain: String,
+    approval_scope: String,
+    exec: bool,
+    content: String,
+    err_label: String,
+    result: ToolResult,
+    done: bool,
+    doom: bool,
+}
+impl ToolSlot {
+    fn new(call: ToolCall) -> Self {
+        Self {
+            describe: call.name.clone(),
+            call,
+            handler: None,
+            args: Value::Null,
+            network_approved: false,
+            approved_domain: String::new(),
+            approval_scope: String::new(),
+            exec: false,
+            content: String::new(),
+            err_label: String::new(),
+            result: ToolResult::default(),
+            done: false,
+            doom: false,
+        }
+    }
+    fn set_result(&mut self, result: ToolResult) {
+        self.content = result.content.clone();
+        self.result = result;
+        self.done = true;
+    }
+    fn finish_error(&mut self, label: String, content: String) {
+        self.err_label = label;
+        self.content = content;
+        self.done = true;
+    }
+}
+
+fn append_call_time_context(
+    mut messages: Vec<Message>,
+    context: &str,
+    plan_mode: bool,
+) -> Vec<Message> {
+    let mut content = context.to_string();
+    if plan_mode {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(crate::prompt::PLAN_MODE_PROMPT);
+    }
+    if !content.is_empty() {
+        let wrapped = if context.is_empty() {
+            content
+        } else {
+            format!(
+                "<turn-context>\n{context}\n</turn-context>{}",
+                &content[context.len()..]
+            )
+        };
+        messages.push(Message::user(wrapped));
+    }
+    messages
+}
+pub fn user_message_with_attachments(
+    content: &str,
+    attachments: &[agent_core::AgentAttachment],
+) -> Message {
+    let mut parts = text_parts(content);
+    parts.extend(attachments.iter().map(|attachment| ContentPart::Image {
+        image: llm_types::ImageSource::Base64 {
+            media_type: attachment.mime_type.clone(),
+            data: attachment.data.clone(),
+        },
+    }));
+    Message::new(Role::User, parts)
+}
+fn text_parts(text: &str) -> Vec<ContentPart> {
+    if text.is_empty() {
+        vec![]
+    } else {
+        vec![ContentPart::text(text)]
+    }
+}
+fn nonempty(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.into())
+    }
+}
+fn assistant_log(message: &Message) -> Value {
+    let mut data = json!({});
+    if !message.text_content().is_empty() {
+        data["content"] = json!(message.text_content());
+    }
+    if !message.tool_calls.is_empty() {
+        data["tool_calls"] = Value::Array(
+            message
+                .tool_calls
+                .iter()
+                .map(|call| json!({"id":call.id,"name":call.name,"arguments":call.arguments}))
+                .collect(),
+        );
+    }
+    data
+}
+fn report_json(report: &RunReport) -> Value {
+    let confidence = if report.confidence.fract() == 0.0 {
+        json!(report.confidence as i64)
+    } else {
+        json!(report.confidence)
+    };
+    let mut value = json!({"status":report.status,"summary":report.summary,"confidence":confidence,"stepsUsed":report.steps_used});
+    if report.max_prompt_tokens > 0 {
+        value["maxPromptTokens"] = json!(report.max_prompt_tokens);
+    }
+    value
+}
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        text.into()
+    } else {
+        format!("{}...", &text[..truncate_utf8(text, max)])
+    }
+}
+
+fn tool_result_message(call_id: &str, name: &str, content: &str, parts: &[ContentPart]) -> Message {
+    let mut content_parts = Vec::new();
+    if !content.is_empty() {
+        content_parts.push(ContentPart::text(content));
+    }
+    for part in parts {
+        if let ContentPart::Image { image } = part {
+            let keep = match image {
+                llm_types::ImageSource::Base64 { data, .. } => !data.is_empty(),
+                llm_types::ImageSource::Url { url } => !url.is_empty(),
+            };
+            if keep {
+                content_parts.push(part.clone());
+            }
+        }
+    }
+    let mut message = Message::new(Role::Tool, content_parts);
+    message.tool_call_id = Some(call_id.into());
+    message.name = Some(name.into());
+    message
+}
+
+fn user_message_attachments(message: &Message) -> Vec<Value> {
+    let mut out = vec![];
+    for part in &message.content {
+        if let ContentPart::Image {
+            image: llm_types::ImageSource::Base64 { media_type, data },
+        } = part
+        {
+            if data.is_empty() {
+                continue;
+            }
+            let mime = if media_type.is_empty() {
+                "image/png"
+            } else {
+                media_type.as_str()
+            };
+            let mut item = serde_json::Map::new();
+            item.insert("type".into(), json!("image"));
+            if !mime.is_empty() {
+                item.insert("mimeType".into(), json!(mime));
+            }
+            item.insert(
+                "dataUrl".into(),
+                json!(format!("data:{mime};base64,{data}")),
+            );
+            out.push(Value::Object(item));
+        }
+    }
+    out
+}
+fn limit_tool_output(content: &str, max: usize) -> String {
+    if max == 0 || content.len() <= max {
+        return content.into();
+    }
+    let cut = truncate_utf8(content, max);
+    format!(
+        "{}\n...[truncated, {} total chars]",
+        &content[..cut],
+        content.len()
+    )
+}
+fn truncate_utf8(text: &str, max: usize) -> usize {
+    if max >= text.len() {
+        return text.len();
+    }
+    let mut cut = max;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+fn compact_messages(
+    mut messages: Vec<Message>,
+    config: &RunConfig,
+    last_actual: u64,
+    est_sent: u64,
+    model: &str,
+) -> Vec<Message> {
+    if messages.len() <= 1 {
+        return messages;
+    }
+    messages = keep_complete_tool_pairs(messages);
+    let high = high_water_tokens(config, model);
+    if high == 0 {
+        return messages;
+    }
+    let delta = estimate_turn_tokens(&messages).saturating_sub(est_sent);
+    let pressure = if last_actual > 0 {
+        last_actual + delta > high
+    } else {
+        estimate_turn_tokens(&messages) > high
+    };
+    if !pressure {
+        return messages;
+    }
+    let protected = recent_tool_call_ids(&messages, config.keep_recent_tool_steps);
+    messages = dedup_tool_results(messages);
+    messages = prune_tool_results(messages, config.tool_truncate_chars, &protected);
+
+    let mut retain_ratio = config.compaction_low_water_ratio;
+    if retain_ratio <= 0.0 {
+        retain_ratio = 0.5;
+    }
+    if retain_ratio > 1.0 {
+        retain_ratio = 1.0;
+    }
+    let budget = (messages_byte_size(&messages) as f64 * retain_ratio) as usize;
+    if messages_byte_size(&messages) > budget {
+        snip_head(messages, budget, config.keep_recent_tool_steps)
+    } else {
+        messages
+    }
+}
+
+fn model_generation<'a>(config: &'a RunConfig, model: &str) -> Option<&'a ModelGenerationParams> {
+    if model.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = model.splitn(3, '/').collect();
+    let bare = if parts.len() >= 2 { parts[1] } else { model };
+    let lower_id = model.to_lowercase();
+    let lower_bare = bare.to_lowercase();
+    config
+        .model_generation
+        .iter()
+        .find(|params| params.model.to_lowercase() == lower_id)
+        .or_else(|| {
+            config
+                .model_generation
+                .iter()
+                .find(|params| params.model.to_lowercase() == lower_bare)
+        })
+}
+
+fn model_context_limits(config: &RunConfig, model: &str) -> (u64, u64) {
+    let parts: Vec<&str> = model.splitn(3, '/').collect();
+    let bare = if parts.len() >= 2 { parts[1] } else { model };
+    let lower_id = model.to_lowercase();
+    let lower_bare = bare.to_lowercase();
+    let matched = config
+        .model_limits
+        .iter()
+        .find(|limit| limit.model.to_lowercase() == lower_id)
+        .or_else(|| {
+            config
+                .model_limits
+                .iter()
+                .find(|limit| limit.model.to_lowercase() == lower_bare)
+        });
+    if let Some(limit) = matched {
+        let window = if limit.context_window > 0 {
+            limit.context_window
+        } else {
+            config.context_window
+        };
+        let max_out = if limit.max_output_tokens > 0 {
+            limit.max_output_tokens
+        } else {
+            config.max_output_tokens
+        };
+        return (window, max_out);
+    }
+    (config.context_window, config.max_output_tokens)
+}
+
+fn high_water_tokens(config: &RunConfig, model: &str) -> u64 {
+    if config.compaction_trigger_ratio <= 0.0 {
+        return 0;
+    }
+    let (window, max_out) = model_context_limits(config, model);
+    if window == 0 {
+        return 0;
+    }
+    let usable = window.saturating_sub(max_out);
+    let usable = if usable == 0 { window } else { usable };
+    (usable as f64 * config.compaction_trigger_ratio) as u64
+}
+
+fn set_message_text(message: &mut Message, value: &str) {
+    let images: Vec<ContentPart> = std::mem::take(&mut message.content)
+        .into_iter()
+        .filter(|part| !matches!(part, ContentPart::Text { .. }))
+        .collect();
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    if !value.is_empty() {
+        parts.push(ContentPart::text(value));
+    }
+    parts.extend(images);
+    message.content = parts;
+}
+
+fn recent_tool_call_ids(messages: &[Message], keep: usize) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    if keep == 0 {
+        return ids;
+    }
+    let mut found = 0;
+    for message in messages.iter().rev() {
+        if message.role != Role::Assistant || message.tool_calls.is_empty() {
+            continue;
+        }
+        for call in &message.tool_calls {
+            if !call.id.is_empty() {
+                ids.insert(call.id.clone());
+            }
+        }
+        found += 1;
+        if found >= keep {
+            break;
+        }
+    }
+    ids
+}
+
+fn is_pinned_compaction_tool(name: &str) -> bool {
+    name == "ask_user"
+}
+
+fn tool_call_names_by_id(messages: &[Message]) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for message in messages {
+        if message.role == Role::Assistant {
+            for call in &message.tool_calls {
+                if !call.id.is_empty() && !call.name.is_empty() {
+                    names.insert(call.id.clone(), call.name.clone());
+                }
+            }
+        }
+        if message.role == Role::Tool {
+            if let (Some(id), Some(name)) = (&message.tool_call_id, &message.name) {
+                if !id.is_empty() && !name.is_empty() {
+                    names.entry(id.clone()).or_insert_with(|| name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+fn compaction_tool_name(
+    messages: &[Message],
+    index: usize,
+    names: &BTreeMap<String, String>,
+) -> String {
+    let Some(message) = messages.get(index) else {
+        return String::new();
+    };
+    if let Some(name) = &message.name {
+        if !name.is_empty() {
+            return name.clone();
+        }
+    }
+    message
+        .tool_call_id
+        .as_ref()
+        .and_then(|id| names.get(id))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn assistant_has_pinned_tools(message: &Message, names: &BTreeMap<String, String>) -> bool {
+    for call in &message.tool_calls {
+        let name = if call.name.is_empty() {
+            names.get(&call.id).cloned().unwrap_or_default()
+        } else {
+            call.name.clone()
+        };
+        if is_pinned_compaction_tool(&name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn go_value_string(value: &Value) -> String {
+    match value {
+        Value::Null => "<nil>".into(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::String(value) => value.clone(),
+        Value::Array(items) => {
+            let inner = items
+                .iter()
+                .map(go_value_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("[{inner}]")
+        }
+        Value::Object(map) => {
+            let inner = map
+                .iter()
+                .map(|(key, value)| format!("{key}:{}", go_value_string(value)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("map[{inner}]")
+        }
+    }
+}
+
+fn tool_input_key(arguments: &Value) -> String {
+    let Some(map) = arguments.as_object() else {
+        return String::new();
+    };
+    let mut keys: Vec<&String> = map.keys().filter(|key| !key.starts_with("__")).collect();
+    keys.sort();
+    let mut out = String::new();
+    for key in keys {
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&go_value_string(&map[key]));
+        out.push(',');
+    }
+    out
+}
+
+fn dedup_tool_results(mut messages: Vec<Message>) -> Vec<Message> {
+    let mut key_to_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for message in &messages {
+        if message.role == Role::Assistant {
+            for call in &message.tool_calls {
+                let key = format!("{}|{}", call.name, tool_input_key(&call.arguments));
+                key_to_ids.entry(key).or_default().push(call.id.clone());
+            }
+        }
+    }
+    let mut dup_ids = BTreeSet::new();
+    for ids in key_to_ids.values() {
+        if ids.len() <= 1 {
+            continue;
+        }
+        for id in &ids[..ids.len() - 1] {
+            dup_ids.insert(id.clone());
+        }
+    }
+    if dup_ids.is_empty() {
+        return messages;
+    }
+    let names = tool_call_names_by_id(&messages);
+    for index in 0..messages.len() {
+        if messages[index].role != Role::Tool {
+            continue;
+        }
+        let Some(call_id) = messages[index].tool_call_id.clone() else {
+            continue;
+        };
+        if !dup_ids.contains(&call_id) {
+            continue;
+        }
+        let name = compaction_tool_name(&messages, index, &names);
+        if is_pinned_compaction_tool(&name) {
+            continue;
+        }
+        let own_name = messages[index].name.clone().unwrap_or_default();
+        let text = format!("[dedup] {own_name}: 重复调用，同输入，参见最新结果");
+        set_message_text(&mut messages[index], &text);
+    }
+    messages
+}
+
+const TOOL_RESULT_PRUNE_MARKER: &str = "\n\n[... tool result middle pruned ...]\n\n";
+
+fn is_read_skill_pruned(content: &str) -> bool {
+    content.starts_with(READ_SKILL_PRUNE_MARKER)
+}
+
+fn is_tool_result_pruned(content: &str) -> bool {
+    content.contains(TOOL_RESULT_PRUNE_MARKER) || is_read_skill_pruned(content)
+}
+
+fn tool_result_prune_head_tail(threshold: usize) -> (usize, usize) {
+    let marker_len = TOOL_RESULT_PRUNE_MARKER.len();
+    if threshold <= marker_len {
+        return (threshold / 2, 0);
+    }
+    let budget = threshold - marker_len;
+    if budget < 64 {
+        return (threshold / 2, 0);
+    }
+    let mut head = budget * 3 / 4;
+    let mut tail = budget / 8;
+    if head + tail > budget {
+        tail = budget - head;
+    }
+    if head == 0 {
+        head = 0;
+    }
+    (head, tail)
+}
+
+fn prune_tool_result_content(content: &str, mut threshold: usize) -> String {
+    if threshold == 0 {
+        threshold = 8192;
+    }
+    if content.len() <= threshold || is_tool_result_pruned(content) {
+        return content.into();
+    }
+    let (head, tail) = tool_result_prune_head_tail(threshold);
+    let head_end = truncate_utf8(content, head);
+    let head_part = &content[..head_end];
+    if tail == 0 {
+        return format!("{head_part}{TOOL_RESULT_PRUNE_MARKER}");
+    }
+    let mut tail_start = content.len().saturating_sub(tail);
+    while tail_start > head_end
+        && tail_start < content.len()
+        && !content.is_char_boundary(tail_start)
+    {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return format!("{head_part}{TOOL_RESULT_PRUNE_MARKER}");
+    }
+    format!(
+        "{head_part}{TOOL_RESULT_PRUNE_MARKER}{}",
+        &content[tail_start..]
+    )
+}
+
+fn stub_read_skill_result(content: &str) -> String {
+    if is_read_skill_pruned(content) {
+        content.into()
+    } else {
+        READ_SKILL_PRUNE_PLACEHOLDER.into()
+    }
+}
+
+fn prune_tool_results(
+    mut messages: Vec<Message>,
+    mut threshold: usize,
+    protected: &BTreeSet<String>,
+) -> Vec<Message> {
+    if threshold == 0 {
+        threshold = 8192;
+    }
+    let names = tool_call_names_by_id(&messages);
+    for index in 0..messages.len() {
+        if messages[index].role != Role::Tool {
+            continue;
+        }
+        let name = compaction_tool_name(&messages, index, &names);
+        if is_pinned_compaction_tool(&name) {
+            continue;
+        }
+        if name == "read_skill" {
+            let content = messages[index].text_content();
+            let stubbed = stub_read_skill_result(&content);
+            set_message_text(&mut messages[index], &stubbed);
+            continue;
+        }
+        if messages[index]
+            .tool_call_id
+            .as_ref()
+            .is_some_and(|id| protected.contains(id))
+        {
+            continue;
+        }
+        let content = messages[index].text_content();
+        let pruned = prune_tool_result_content(&content, threshold);
+        set_message_text(&mut messages[index], &pruned);
+    }
+    messages
+}
+
+fn keep_complete_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
+    if messages.is_empty() {
+        return messages;
+    }
+    let mut results: BTreeMap<String, Message> = BTreeMap::new();
+    for message in &messages {
+        if message.role == Role::Tool {
+            if let Some(id) = &message.tool_call_id {
+                if !id.is_empty() {
+                    results.entry(id.clone()).or_insert_with(|| message.clone());
+                }
+            }
+        }
+    }
+    let mut used = BTreeSet::new();
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+            let kept: Vec<ToolCall> = message
+                .tool_calls
+                .iter()
+                .filter(|call| results.contains_key(&call.id) && !used.contains(&call.id))
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                if !message.text_content().is_empty() {
+                    let mut copy = message;
+                    copy.tool_calls.clear();
+                    out.push(copy);
+                }
+                continue;
+            }
+            let mut copy = message;
+            copy.tool_calls = kept.clone();
+            out.push(copy);
+            for call in kept {
+                if let Some(result) = results.get(&call.id) {
+                    out.push(result.clone());
+                }
+                used.insert(call.id);
+            }
+        } else if message.role == Role::Tool {
+            continue;
+        } else {
+            out.push(message);
+        }
+    }
+    out
+}
+
+fn post_goal_retain_start(messages: &[Message], last_user: usize, keep: usize) -> usize {
+    if keep == 0 {
+        return messages.len();
+    }
+    let mut found = 0;
+    for index in (last_user + 1..messages.len()).rev() {
+        if messages[index].role == Role::Assistant && !messages[index].tool_calls.is_empty() {
+            found += 1;
+            if found >= keep {
+                return index;
+            }
+        }
+    }
+    last_user + 1
+}
+
+fn snip_head(messages: Vec<Message>, budget: usize, keep: usize) -> Vec<Message> {
+    let system_count = messages
+        .iter()
+        .take_while(|message| message.role == Role::System)
+        .count();
+    let last_user = (system_count..messages.len())
+        .rev()
+        .find(|&index| messages[index].role == Role::User);
+    let end = last_user.unwrap_or(messages.len());
+    let result = snip_range(messages, system_count, end, budget, None);
+    if messages_byte_size(&result) <= budget {
+        return result;
+    }
+    let Some(last_user) = last_user else {
+        return result;
+    };
+    let retain_start = post_goal_retain_start(&result, last_user, keep);
+    snip_range(result, last_user + 1, retain_start, budget, Some(last_user))
+}
+
+fn snip_range(
+    mut result: Vec<Message>,
+    start: usize,
+    mut end: usize,
+    budget: usize,
+    mut goal_idx: Option<usize>,
+) -> Vec<Message> {
+    let names = tool_call_names_by_id(&result);
+    let mut index = start;
+    while index < end && index < result.len() {
+        if messages_byte_size(&result) <= budget {
+            break;
+        }
+        if goal_idx == Some(index) {
+            index += 1;
+            continue;
+        }
+        let role = result[index].role.clone();
+        if role == Role::Tool
+            && is_pinned_compaction_tool(&compaction_tool_name(&result, index, &names))
+        {
+            index += 1;
+            continue;
+        }
+        if role == Role::Assistant && !result[index].tool_calls.is_empty() {
+            if assistant_has_pinned_tools(&result[index], &names) {
+                let ids: BTreeSet<String> = result[index]
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.id.clone())
+                    .collect();
+                index += 1;
+                while index < end && index < result.len() {
+                    if result[index].role == Role::Tool
+                        && result[index]
+                            .tool_call_id
+                            .as_ref()
+                            .is_some_and(|id| ids.contains(id))
+                    {
+                        index += 1;
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+            let ids: BTreeSet<String> = result[index]
+                .tool_calls
+                .iter()
+                .map(|call| call.id.clone())
+                .collect();
+            result.remove(index);
+            if let Some(goal) = goal_idx {
+                if goal > index {
+                    goal_idx = Some(goal - 1);
+                }
+            }
+            if end > index {
+                end -= 1;
+            }
+            let mut j = index;
+            while j < result.len() && j < end {
+                if result[j].role == Role::Tool
+                    && result[j]
+                        .tool_call_id
+                        .as_ref()
+                        .is_some_and(|id| ids.contains(id))
+                {
+                    result.remove(j);
+                    if let Some(goal) = goal_idx {
+                        if goal > j {
+                            goal_idx = Some(goal - 1);
+                        }
+                    }
+                    if end > j {
+                        end -= 1;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        let remove_plain = goal_idx.is_none_or(|goal| index < goal);
+        if remove_plain {
+            result.remove(index);
+            if let Some(goal) = goal_idx {
+                if goal > index {
+                    goal_idx = Some(goal - 1);
+                }
+            }
+            if end > index {
+                end -= 1;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    result
+}
+
+fn text_content_len(message: &Message) -> usize {
+    message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.len()),
+            _ => None,
+        })
+        .sum()
+}
+
+fn go_role_str(role: &Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::Developer => "developer",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn estimate_turn_tokens(messages: &[Message]) -> u64 {
+    let mut total: u64 = 0;
+    for message in messages {
+        let mut tokens = (go_role_str(&message.role).len()
+            + text_content_len(message)
+            + message.name.as_deref().unwrap_or("").len()
+            + message.tool_call_id.as_deref().unwrap_or("").len()) as u64
+            / 4;
+        for part in &message.content {
+            if let ContentPart::Image { image } = part {
+                let has_data = match image {
+                    llm_types::ImageSource::Base64 { data, .. } => !data.is_empty(),
+                    llm_types::ImageSource::Url { url } => !url.is_empty(),
+                };
+                if has_data {
+                    tokens += 1600;
+                }
+            }
+        }
+        for call in &message.tool_calls {
+            let raw = serde_json::to_string(&call.arguments).unwrap_or_default();
+            tokens += (call.id.len() + call.name.len() + raw.len()) as u64 / 4;
+        }
+        total += tokens;
+    }
+    total
+}
+
+fn messages_byte_size(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            text_content_len(message)
+                + message
+                    .reasoning
+                    .as_ref()
+                    .and_then(|reasoning| reasoning.text.as_ref())
+                    .map_or(0, String::len)
+                + message.name.as_deref().unwrap_or("").len()
+                + message.tool_call_id.as_deref().unwrap_or("").len()
+                + message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        let raw = serde_json::to_string(&call.arguments).unwrap_or_default();
+                        call.id.len() + call.name.len() + raw.len()
+                    })
+                    .sum::<usize>()
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    #[test]
+    fn read_skill_is_stubbed_even_when_short_and_ask_user_is_pinned() {
+        let protected = BTreeSet::new();
+        let mut skill = Message::tool("skill-id", "full skill body");
+        skill.name = Some("read_skill".into());
+        let mut ask = Message::tool("ask-id", "sensitive user answer");
+        ask.name = Some("ask_user".into());
+        let messages = prune_tool_results(vec![skill, ask], 8192, &protected);
+        assert_eq!(messages[0].text_content(), READ_SKILL_PRUNE_PLACEHOLDER);
+        assert_eq!(messages[1].text_content(), "sensitive user answer");
+        let again = prune_tool_results(messages, 8192, &protected);
+        assert_eq!(again[0].text_content(), READ_SKILL_PRUNE_PLACEHOLDER);
+    }
+}
+
+#[cfg(test)]
+mod extended_compaction_tests {
+    use super::*;
+
+    fn tool_message(id: &str, name: &str, content: &str) -> Message {
+        let mut message = Message::tool(id, content);
+        message.name = Some(name.into());
+        message
+    }
+
+    #[test]
+    fn keep_complete_tool_pairs_drops_orphans_and_orders_results() {
+        let mut assistant = Message::new(Role::Assistant, vec![ContentPart::text("working")]);
+        assistant.tool_calls = vec![
+            ToolCall::new("c1", "read_file", json!({"path":"a"})),
+            ToolCall::new("c2", "read_file", json!({"path":"b"})),
+        ];
+        let messages = vec![
+            Message::user("goal"),
+            assistant,
+            tool_message("c2", "read_file", "two"),
+            tool_message("orphan", "read_file", "orphan"),
+            tool_message("c1", "read_file", "one"),
+        ];
+        let paired = keep_complete_tool_pairs(messages);
+        assert_eq!(paired.len(), 4);
+        assert_eq!(paired[1].tool_calls.len(), 2);
+        assert_eq!(paired[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(paired[3].tool_call_id.as_deref(), Some("c2"));
+
+        let mut missing = Message::new(Role::Assistant, vec![]);
+        missing.tool_calls = vec![ToolCall::new("missing", "write", json!({}))];
+        let paired = keep_complete_tool_pairs(vec![missing]);
+        assert!(paired.is_empty());
+    }
+
+    #[test]
+    fn dedup_skips_pinned_ask_user_and_prune_is_idempotent_utf8_safe() {
+        let mut a1 = Message::new(Role::Assistant, vec![]);
+        a1.tool_calls = vec![
+            ToolCall::new("w1", "write", json!({"path":"a"})),
+            ToolCall::new("q1", "ask_user", json!({"question":"x"})),
+        ];
+        let mut a2 = Message::new(Role::Assistant, vec![]);
+        a2.tool_calls = vec![
+            ToolCall::new("w2", "write", json!({"path":"a"})),
+            ToolCall::new("q2", "ask_user", json!({"question":"x"})),
+        ];
+        let messages = vec![
+            a1,
+            tool_message("w1", "write", "old"),
+            tool_message("q1", "ask_user", "keep answer"),
+            a2,
+            tool_message("w2", "write", "new"),
+            tool_message("q2", "ask_user", "latest answer"),
+        ];
+        let names = tool_call_names_by_id(&messages);
+        assert_eq!(compaction_tool_name(&messages, 1, &names), "write");
+        let deduped = dedup_tool_results(messages);
+        assert_eq!(
+            deduped[1].text_content(),
+            "[dedup] write: 重复调用，同输入，参见最新结果"
+        );
+        assert_eq!(deduped[2].text_content(), "keep answer");
+        assert_eq!(deduped[4].text_content(), "new");
+        assert_eq!(deduped[5].text_content(), "latest answer");
+
+        let long = format!("{}TAIL", "你".repeat(100));
+        let pruned = prune_tool_result_content(&long, 120);
+        assert!(is_tool_result_pruned(&pruned));
+        assert!(pruned.contains(TOOL_RESULT_PRUNE_MARKER));
+        assert!(pruned.ends_with("TAIL"));
+        assert_eq!(prune_tool_result_content(&pruned, 120), pruned);
+        let small = prune_tool_result_content(&long, 70);
+        assert!(small.contains(TOOL_RESULT_PRUNE_MARKER));
+    }
+
+    #[test]
+    fn snip_head_preserves_system_goal_and_pinned_ask_user_pair() {
+        let mut ask = Message::new(Role::Assistant, vec![]);
+        ask.tool_calls = vec![ToolCall::new("a1", "ask_user", json!({"question":"q"}))];
+        let mut write = Message::new(Role::Assistant, vec![]);
+        write.tool_calls = vec![ToolCall::new("w1", "write", json!({"path":"a"}))];
+        let messages = vec![
+            Message::system("system"),
+            Message::user("goal"),
+            ask,
+            tool_message("a1", "ask_user", "answer"),
+            write,
+            tool_message("w1", "write", &"x".repeat(2000)),
+            Message::assistant("done"),
+        ];
+        let result = snip_head(messages, 10, 0);
+        assert_eq!(result[0].role, Role::System);
+        assert_eq!(result[1].text_content(), "goal");
+        assert!(result
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("a1")));
+        assert!(!result
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("w1")));
+        assert!(result
+            .iter()
+            .any(|message| message.text_content() == "done"));
+
+        let pre_goal = vec![
+            Message::system("sys"),
+            Message::user("old challenge padding padding padding"),
+            Message::assistant("old answer padding padding padding"),
+            Message::user("goal"),
+            Message::assistant("done"),
+        ];
+        let budget = messages_byte_size(&[
+            Message::system("sys"),
+            Message::user("goal"),
+            Message::assistant("done"),
+        ]);
+        let result = snip_head(pre_goal, budget, 3);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[1].text_content(), "goal");
+        assert_eq!(result[2].text_content(), "done");
+    }
+
+    #[test]
+    fn limit_tool_output_uses_go_truncation_marker_and_utf8_boundary() {
+        assert_eq!(
+            limit_tool_output("abcdefghij", 5),
+            "abcde\n...[truncated, 10 total chars]"
+        );
+        let cut = limit_tool_output("你好世界", 7);
+        assert!(cut.starts_with("你好"));
+        assert!(cut.ends_with("\n...[truncated, 12 total chars]"));
+    }
+
+    #[test]
+    fn high_water_uses_model_context_limit_with_default_fallback() {
+        let config = RunConfig {
+            compaction_trigger_ratio: 0.85,
+            context_window: 128_000,
+            max_output_tokens: 8192,
+            model_limits: vec![ModelContextLimit {
+                model: "deepseek-v4-flash".into(),
+                context_window: 1_000_000,
+                max_output_tokens: 384_000,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            high_water_tokens(&config, "deepseek/deepseek-v4-flash"),
+            ((1_000_000 - 384_000) as f64 * 0.85) as u64
+        );
+        assert_eq!(
+            high_water_tokens(&config, "unknown/some-model"),
+            ((128_000 - 8192) as f64 * 0.85) as u64
+        );
+    }
+
+    #[test]
+    fn estimate_counts_image_parts_and_tool_args() {
+        let plain = estimate_turn_tokens(&[Message::user("hi")]);
+        let with_image = estimate_turn_tokens(&[{
+            let mut message = Message::user("hi");
+            message.content.push(ContentPart::Image {
+                image: llm_types::ImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "aGk=".into(),
+                },
+            });
+            message
+        }]);
+        assert_eq!(with_image - plain, 1600);
+    }
+}

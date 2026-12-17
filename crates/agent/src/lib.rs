@@ -1,0 +1,2128 @@
+mod attachments;
+mod compaction;
+mod context;
+mod history;
+mod skills;
+pub use attachments::*;
+pub use compaction::*;
+pub use context::*;
+pub use history::*;
+pub use skills::*;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, RwLock, Weak},
+};
+
+use agent_core::{
+    AgentCheckpoint, AgentEvent, AgentTurnLogEntry, RunAccepted, RunRecord, RunResolveContext,
+    RunResult, SkillSnapshot, SubmitRun, ToolContext, WorkspaceResolver,
+};
+use agent_runtime::{
+    recovery::{resume_turn_with_spec, RecoveryManager, ResumeHandler, ResumeSpec},
+    ChatProvider, EventSink, RunConfig, RunError, ToolHandler, ToolRegistry, TurnContext, TurnLog,
+    TurnRunner,
+};
+use agent_store::{now_millis, SqliteRunStore, StoreError};
+use agent_tool_registry::{ToolCatalog, ToolCatalogError, ToolDescriptor};
+use async_trait::async_trait;
+use dashmap::DashMap;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Tool(#[from] ToolCatalogError),
+    #[error("invalid run: {0}")]
+    InvalidRun(String),
+    #[error("model provider error: {0}")]
+    Provider(String),
+}
+
+pub struct ProviderPreparation {
+    pub provider: Arc<dyn ChatProvider>,
+    pub snapshot: Option<Value>,
+}
+
+#[async_trait]
+pub trait RunProviderFactory: Send + Sync {
+    async fn provider_for(
+        &self,
+        run: &SubmitRun,
+        snapshot: Option<&Value>,
+    ) -> Result<ProviderPreparation, AgentError>;
+}
+
+pub trait ApprovalFactory: Send + Sync {
+    fn for_run(
+        &self,
+        context: &RunResolveContext,
+        run_id: &str,
+    ) -> Arc<dyn agent_runtime::ApprovalHandler>;
+}
+
+pub trait SteerFactory: Send + Sync {
+    fn for_run(&self, context: &RunResolveContext) -> Arc<dyn agent_runtime::SteerSource>;
+}
+
+#[derive(Clone)]
+pub struct EmbeddedAgent {
+    inner: Arc<Inner>,
+}
+#[derive(Clone)]
+pub struct WeakEmbeddedAgent {
+    inner: Weak<Inner>,
+}
+impl WeakEmbeddedAgent {
+    pub fn upgrade(&self) -> Result<EmbeddedAgent, AgentError> {
+        self.inner
+            .upgrade()
+            .map(|inner| EmbeddedAgent { inner })
+            .ok_or_else(|| AgentError::Provider("embedded agent is no longer available".into()))
+    }
+    pub async fn submit(&self, request: SubmitRun) -> Result<RunAccepted, AgentError> {
+        self.upgrade()?.submit(request).await
+    }
+    pub async fn wait_result(&self, run_id: &str) -> Result<RunResult, AgentError> {
+        self.upgrade()?.wait_result(run_id).await
+    }
+    pub fn cancel(&self, run_id: &str) -> Result<bool, AgentError> {
+        self.upgrade()?.cancel(run_id)
+    }
+    pub fn publish_event(
+        &self,
+        run_id: &str,
+        kind: &str,
+        payload: Value,
+    ) -> Result<(), AgentError> {
+        self.upgrade()?.publish_event(run_id, kind, payload)
+    }
+}
+struct ExecutionPreparation {
+    registry: ToolRegistry,
+    snapshot: SkillSnapshot,
+    skill_tools_active: bool,
+    tool_context: ToolContext,
+}
+struct Inner {
+    store: Arc<SqliteRunStore>,
+    providers: Arc<dyn RunProviderFactory>,
+    skills: RwLock<Option<Arc<dyn SkillProvider>>>,
+    approval: RwLock<Option<Arc<dyn ApprovalFactory>>>,
+    steers: RwLock<Option<Arc<dyn SteerFactory>>>,
+    workspace_resolver: RwLock<Option<Arc<dyn WorkspaceResolver>>>,
+    tools: Arc<ToolCatalog>,
+    tool_observer: RwLock<Option<Arc<dyn agent_runtime::ToolResultObserver>>>,
+    config: RwLock<RunConfig>,
+    active: DashMap<String, CancellationToken>,
+    executing: dashmap::DashSet<String>,
+    notifications: tokio::sync::watch::Sender<u64>,
+}
+
+impl EmbeddedAgent {
+    pub fn new(
+        store: Arc<SqliteRunStore>,
+        providers: Arc<dyn RunProviderFactory>,
+        tools: Arc<ToolCatalog>,
+    ) -> Self {
+        Self::with_config(store, providers, tools, RunConfig::default())
+    }
+    pub fn with_config(
+        store: Arc<SqliteRunStore>,
+        providers: Arc<dyn RunProviderFactory>,
+        tools: Arc<ToolCatalog>,
+        config: RunConfig,
+    ) -> Self {
+        let (notifications, _) = tokio::sync::watch::channel(0);
+        Self {
+            inner: Arc::new(Inner {
+                store,
+                providers,
+                skills: RwLock::new(None),
+                approval: RwLock::new(None),
+                steers: RwLock::new(None),
+                workspace_resolver: RwLock::new(None),
+                tools,
+                tool_observer: RwLock::new(None),
+                config: RwLock::new(config),
+                active: DashMap::new(),
+                executing: dashmap::DashSet::new(),
+                notifications,
+            }),
+        }
+    }
+
+    pub fn run_config(&self) -> RunConfig {
+        self.inner.config.read().expect("run config lock").clone()
+    }
+
+    pub fn set_tool_result_observer(&self, observer: Arc<dyn agent_runtime::ToolResultObserver>) {
+        *self
+            .inner
+            .tool_observer
+            .write()
+            .expect("tool observer lock") = Some(observer);
+    }
+
+    pub fn set_run_config(&self, config: RunConfig) {
+        *self.inner.config.write().expect("run config lock") = config;
+    }
+
+    pub fn downgrade(&self) -> WeakEmbeddedAgent {
+        WeakEmbeddedAgent {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    pub fn with_skill_provider(self, provider: Arc<dyn SkillProvider>) -> Self {
+        self.set_skill_provider(provider);
+        self
+    }
+    pub fn set_skill_provider(&self, provider: Arc<dyn SkillProvider>) {
+        *self.inner.skills.write().expect("skill provider lock") = Some(provider);
+    }
+
+    pub fn with_approval_factory(self, factory: Arc<dyn ApprovalFactory>) -> Self {
+        self.set_approval_factory(factory);
+        self
+    }
+    pub fn set_approval_factory(&self, factory: Arc<dyn ApprovalFactory>) {
+        *self.inner.approval.write().expect("approval factory lock") = Some(factory);
+    }
+
+    pub fn with_steer_factory(self, factory: Arc<dyn SteerFactory>) -> Self {
+        self.set_steer_factory(factory);
+        self
+    }
+    pub fn set_steer_factory(&self, factory: Arc<dyn SteerFactory>) {
+        *self.inner.steers.write().expect("steer factory lock") = Some(factory);
+    }
+
+    pub fn with_workspace_resolver(self, resolver: Arc<dyn WorkspaceResolver>) -> Self {
+        self.set_workspace_resolver(resolver);
+        self
+    }
+    pub fn set_workspace_resolver(&self, resolver: Arc<dyn WorkspaceResolver>) {
+        *self
+            .inner
+            .workspace_resolver
+            .write()
+            .expect("workspace resolver lock") = Some(resolver);
+    }
+
+    pub fn register_tool(
+        &self,
+        descriptor: ToolDescriptor,
+        handler: Arc<dyn ToolHandler>,
+    ) -> Result<ToolDescriptor, AgentError> {
+        Ok(self.inner.tools.register_handler(descriptor, handler)?)
+    }
+
+    pub fn unregister_tool(&self, id: &str) -> Result<bool, AgentError> {
+        Ok(self.inner.tools.unregister(id)?)
+    }
+
+    /// Shared tool catalog for host-managed dynamic tool sources such as MCP.
+    pub fn tool_catalog(&self) -> Arc<ToolCatalog> {
+        self.inner.tools.clone()
+    }
+
+    pub async fn submit(&self, request: SubmitRun) -> Result<RunAccepted, AgentError> {
+        validate_run(&request)?;
+        let request = SubmitRun {
+            attachments: normalize_attachments(&request.attachments)?,
+            ..request
+        };
+        if let Some(existing) = self.inner.store.get_by_command(&request.command_id)? {
+            if existing.request != request {
+                return Err(StoreError::CommandConflict(request.command_id).into());
+            }
+            return Ok(accepted(existing));
+        }
+        let execution = self.execution_for(&request).await?;
+        let preparation = self.inner.providers.provider_for(&request, None).await?;
+        let now = now_millis();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let record = RunRecord {
+            id: run_id.clone(),
+            command_id: request.command_id.clone(),
+            request,
+            provider_snapshot: preparation.snapshot,
+            status: "accepted".into(),
+            result: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let record = self.inner.store.create_run(&record)?;
+        if record.id != run_id || record.status != "accepted" {
+            return Ok(accepted(record));
+        }
+        let cancellation = CancellationToken::new();
+        self.inner
+            .active
+            .insert(record.id.clone(), cancellation.clone());
+        let agent = self.clone();
+        let task_record = record.clone();
+        tokio::spawn(async move {
+            agent
+                .execute(task_record, preparation.provider, execution, cancellation)
+                .await;
+        });
+        Ok(accepted(record))
+    }
+
+    pub async fn generate_title(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        content: &str,
+        settings_scope: &str,
+    ) -> Result<String, AgentError> {
+        let request = SubmitRun {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+            settings_scope: settings_scope.into(),
+            ..Default::default()
+        };
+        let preparation = self.inner.providers.provider_for(&request, None).await?;
+        let chat_request = llm_types::ChatRequest {
+            messages: vec![
+                llm_types::Message::new(
+                    llm_types::Role::System,
+                    vec![llm_types::ContentPart::text(
+                        "You are a session title generator. Generate a concise title (max 8 words) for the given session description. Reply with ONLY the title, no extra text.",
+                    )],
+                ),
+                llm_types::Message::user(content),
+            ],
+            ..Default::default()
+        };
+        let cancellation = CancellationToken::new();
+        let response = tokio::select! {
+            response = preparation.provider.chat(chat_request, cancellation.clone()) => {
+                response.map_err(|error| AgentError::Provider(error.to_string()))?
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                cancellation.cancel();
+                return Err(AgentError::Provider("title generation timed out".into()));
+            }
+        };
+        Ok(response.content.trim().into())
+    }
+
+    pub async fn submit_and_wait(&self, request: SubmitRun) -> Result<RunResult, AgentError> {
+        let accepted = self.submit(request).await?;
+        self.wait_result(&accepted.run_id).await
+    }
+
+    pub fn get(&self, run_id: &str) -> Result<RunRecord, AgentError> {
+        Ok(self.inner.store.get(run_id)?)
+    }
+    pub fn result(&self, run_id: &str) -> Result<Option<RunResult>, AgentError> {
+        Ok(self.inner.store.get(run_id)?.result)
+    }
+    pub async fn wait_result(&self, run_id: &str) -> Result<RunResult, AgentError> {
+        let mut notifications = self.inner.notifications.subscribe();
+        loop {
+            if let Some(result) = self.result(run_id)? {
+                return Ok(result);
+            }
+            notifications
+                .changed()
+                .await
+                .map_err(|_| AgentError::Provider("agent event channel closed".into()))?;
+        }
+    }
+    pub fn publish_event(
+        &self,
+        run_id: &str,
+        kind: &str,
+        payload: Value,
+    ) -> Result<(), AgentError> {
+        self.get(run_id)?;
+        self.inner.store.append_event(run_id, kind, &payload)?;
+        notify(&self.inner.notifications);
+        Ok(())
+    }
+    pub fn events(&self, run_id: &str, after: u64) -> Result<Vec<AgentEvent>, AgentError> {
+        self.get(run_id)?;
+        Ok(self.inner.store.events(run_id, after)?)
+    }
+    pub fn subscribe(
+        &self,
+        run_id: &str,
+        after: u64,
+    ) -> Result<impl futures_core::Stream<Item = Result<AgentEvent, AgentError>>, AgentError> {
+        self.get(run_id)?;
+        let inner = self.inner.clone();
+        let run_id = run_id.to_owned();
+        let mut notifications = inner.notifications.subscribe();
+        Ok(async_stream::stream! {
+            let mut cursor = after;
+            loop {
+                match inner.store.events(&run_id, cursor) {
+                    Ok(events) if !events.is_empty() => {
+                        for event in events {
+                            cursor = event.seq;
+                            yield Ok(event);
+                        }
+                        // Re-drain before checking terminal state so events
+                        // appended while the consumer handled a yielded event
+                        // are never dropped.
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        yield Err(error.into());
+                        break;
+                    }
+                }
+                match inner.store.get(&run_id) {
+                    Ok(record) if record.result.is_some() => break,
+                    Ok(_) => {}
+                    Err(error) => {
+                        yield Err(error.into());
+                        break;
+                    }
+                }
+                if notifications.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+    pub fn save_checkpoint(
+        &self,
+        run_id: &str,
+        mut checkpoint: AgentCheckpoint,
+    ) -> Result<(), AgentError> {
+        let record = self.get(run_id)?;
+        if checkpoint.session_id.is_empty() {
+            checkpoint.session_id = record.request.external_session_id.clone();
+        }
+        if checkpoint.turn_id.is_empty() {
+            checkpoint.turn_id = record.request.external_turn_id.clone();
+        }
+        if checkpoint.session_id != record.request.external_session_id
+            || checkpoint.turn_id != record.request.external_turn_id
+        {
+            return Err(AgentError::InvalidRun(
+                "checkpoint session/turn does not match the run".into(),
+            ));
+        }
+        self.inner.store.save_checkpoint(run_id, &checkpoint)?;
+        Ok(())
+    }
+    pub fn checkpoint(&self, run_id: &str) -> Result<Option<AgentCheckpoint>, AgentError> {
+        let record = self.get(run_id)?;
+        Ok(self
+            .inner
+            .store
+            .checkpoint(&record.request.external_session_id)?)
+    }
+    pub fn checkpoint_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<AgentCheckpoint>, AgentError> {
+        Ok(self.inner.store.checkpoint(session_id)?)
+    }
+    pub fn acknowledge_event(&self, run_id: &str, event_seq: u64) -> Result<bool, AgentError> {
+        Ok(self.inner.store.acknowledge_outbox(run_id, event_seq)?)
+    }
+    pub fn pending_outbox(&self, limit: usize) -> Result<Vec<AgentEvent>, AgentError> {
+        Ok(self.inner.store.outbox_events(limit)?)
+    }
+    pub fn turn_log(&self, run_id: &str) -> Result<Vec<AgentTurnLogEntry>, AgentError> {
+        Ok(self.inner.store.turn_log(run_id)?)
+    }
+    pub fn recall_tool_result(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        call_id: &str,
+    ) -> Result<Option<agent_core::AgentToolResultRecall>, AgentError> {
+        if turn_id.is_empty() || call_id.is_empty() {
+            return Ok(None);
+        }
+        let runs = self.inner.store.runs_in_session(session_id)?;
+        let Some(run) = runs
+            .iter()
+            .find(|run| run.request.external_turn_id == turn_id || run.id == turn_id)
+        else {
+            return Ok(None);
+        };
+        Ok(recall_from_entries(
+            &self.inner.store.turn_log(&run.id)?,
+            turn_id,
+            call_id,
+        ))
+    }
+    pub fn recall_tool_result_in_session(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> Result<Option<agent_core::AgentToolResultRecall>, AgentError> {
+        if session_id.is_empty() || call_id.is_empty() {
+            return Ok(None);
+        }
+        let runs = self.inner.store.session_runs(session_id)?;
+        for run in runs.iter().rev() {
+            if let Some(recalled) = recall_from_entries(
+                &self.inner.store.turn_log(&run.id)?,
+                &run.request.external_turn_id,
+                call_id,
+            ) {
+                return Ok(Some(recalled));
+            }
+        }
+        Ok(None)
+    }
+    pub fn running(&self) -> Result<Vec<RunRecord>, AgentError> {
+        Ok(self.inner.store.running()?)
+    }
+
+    pub fn cancel(&self, run_id: &str) -> Result<bool, AgentError> {
+        let record = self.get(run_id)?;
+        if record.result.is_some() {
+            return Ok(false);
+        }
+        let mut cancelled = false;
+        if let Some(token) = self.inner.active.get(run_id) {
+            token.cancel();
+            cancelled = true;
+        }
+        let session_id = record.request.external_session_id.clone();
+        let runs = self.inner.store.list_runs()?;
+        for run in runs {
+            if run.request.external_session_id != session_id {
+                continue;
+            }
+            if !matches!(run.status.as_str(), "accepted" | "running") {
+                continue;
+            }
+            if let Some(token) = self.inner.active.get(&run.id) {
+                token.cancel();
+            }
+            self.inner.store.set_status(&run.id, "cancelled")?;
+            if !self.inner.executing.contains(&run.id) {
+                self.inner.store.append_event(
+                    &run.id,
+                    "turn.failed",
+                    &serde_json::json!({
+                        "turnId":run.request.external_turn_id,
+                        "status":"cancelled",
+                        "summary":"cancelled"
+                    }),
+                )?;
+            }
+            cancelled = true;
+        }
+        if cancelled {
+            notify(&self.inner.notifications);
+        }
+        Ok(cancelled)
+    }
+
+    pub async fn resume(&self, run_id: &str) -> Result<RunAccepted, AgentError> {
+        let mut record = self.get(run_id)?;
+        if self.inner.active.contains_key(run_id) {
+            return Ok(accepted(record));
+        }
+        if record.result.is_some() {
+            if !matches!(record.status.as_str(), "cancelled" | "failed") {
+                return Ok(accepted(record));
+            }
+            self.inner.store.reopen_run(run_id)?;
+            record = self.get(run_id)?;
+        }
+        if self.inner.store.turn_log(run_id)?.is_empty() {
+            return Err(AgentError::InvalidRun(
+                "cannot resume a run without persisted turn log entries".into(),
+            ));
+        }
+        let execution = self.execution_for(&record.request).await?;
+        let preparation = self
+            .inner
+            .providers
+            .provider_for(&record.request, record.provider_snapshot.as_ref())
+            .await?;
+        let cancellation = CancellationToken::new();
+        self.inner
+            .active
+            .insert(run_id.into(), cancellation.clone());
+        let agent = self.clone();
+        let task_record = record.clone();
+        tokio::spawn(async move {
+            agent
+                .execute_resume(task_record, preparation.provider, execution, cancellation)
+                .await;
+        });
+        Ok(accepted(record))
+    }
+
+    pub async fn recover_running(&self) -> Result<usize, AgentError> {
+        let candidates = self.inner.store.running()?;
+        let errors = Arc::new(Mutex::new(vec![]));
+        let stream = Arc::new(StoreEventSink {
+            store: self.inner.store.clone(),
+            notifications: self.inner.notifications.clone(),
+            errors: errors.clone(),
+        });
+        let manager = RecoveryManager {
+            store: self.inner.store.clone(),
+            stream,
+            resume: Some(Arc::new(EmbeddedResumeHandler {
+                agent: self.clone(),
+            })),
+        };
+        manager
+            .recover_running()
+            .await
+            .map_err(|error| AgentError::Provider(error.to_string()))?;
+        for candidate in &candidates {
+            let record = self.inner.store.get(&candidate.id)?;
+            if record.result.is_none() && record.status == "failed" {
+                self.inner.store.finish(&RunResult {
+                    run_id: record.id.clone(),
+                    status: "failed".into(),
+                    summary: "expired (process restarted)".into(),
+                    confidence: 0.0,
+                    steps_used: 0,
+                    max_prompt_tokens: 0,
+                })?;
+            }
+        }
+        for candidate in &candidates {
+            let record = self.inner.store.get(&candidate.id)?;
+            self.complete_abandoned_delegation(&record)?;
+        }
+        let persistence_errors = errors.lock().expect("run persistence errors").clone();
+        if !persistence_errors.is_empty() {
+            return Err(AgentError::Provider(format!(
+                "event persistence failed: {}",
+                persistence_errors.join("; ")
+            )));
+        }
+        notify(&self.inner.notifications);
+        Ok(candidates.len())
+    }
+
+    fn complete_abandoned_delegation(&self, record: &RunRecord) -> Result<(), AgentError> {
+        if record.request.agent_mode != "subagent" {
+            return Ok(());
+        }
+        let Some(parent_frame) = record.request.turn_path.iter().rev().nth(1) else {
+            return Ok(());
+        };
+        let Some(parent) = self.inner.store.list_runs()?.into_iter().find(|run| {
+            run.request.external_session_id == record.request.external_session_id
+                && run.request.external_turn_id == parent_frame.turn_id
+        }) else {
+            return Ok(());
+        };
+        let events = self.inner.store.events(&parent.id, 0)?;
+        let Some(started) = events.iter().find(|event| {
+            event.kind == "delegate.started"
+                && event.payload["childTurnId"] == record.request.external_turn_id
+        }) else {
+            return Ok(());
+        };
+        let call_id = started.payload["callId"].as_str().unwrap_or_default();
+        if events.iter().any(|event| {
+            event.kind == "delegate.completed"
+                && event.payload["callId"] == call_id
+                && event.payload["childTurnId"] == record.request.external_turn_id
+        }) {
+            return Ok(());
+        }
+        self.inner.store.append_event(
+            &parent.id,
+            "delegate.completed",
+            &serde_json::json!({
+                "agentId":record.request.agent_id,
+                "status":"failed",
+                "summary":"expired (process restarted)",
+                "childTurnId":record.request.external_turn_id,
+                "callId":call_id,
+            }),
+        )?;
+        notify(&self.inner.notifications);
+        Ok(())
+    }
+
+    async fn execution_for(&self, request: &SubmitRun) -> Result<ExecutionPreparation, AgentError> {
+        let provider = self
+            .inner
+            .skills
+            .read()
+            .expect("skill provider lock")
+            .clone();
+        let context = resolve_context(request);
+        let mut tool_context = ToolContext::from_resolve(&context);
+        tool_context.workspace = self
+            .inner
+            .workspace_resolver
+            .read()
+            .expect("workspace resolver lock")
+            .as_ref()
+            .and_then(|resolver| resolver.resolve(&context));
+        let snapshot = match &provider {
+            Some(provider) => provider.resolve(&context).await?,
+            None => SkillSnapshot::default(),
+        };
+        let mut registry = self.registry_for(&request.tool_grants)?;
+        if let Some(provider) = provider {
+            registry.register(Arc::new(ReadSkillHandler::new(provider, context)));
+        }
+        let bindings: BTreeMap<String, agent_core::SkillToolBinding> = snapshot
+            .tool_bindings
+            .iter()
+            .map(|binding| (binding.tool_id.clone(), binding.clone()))
+            .collect();
+        let tool_ids: BTreeSet<String> = snapshot
+            .skills
+            .iter()
+            .flat_map(|skill| skill.tool_ids.iter().cloned())
+            .collect();
+        let mut active_skill_tools = BTreeSet::new();
+        for tool_id in tool_ids {
+            let Some(binding) = bindings.get(&tool_id) else {
+                continue;
+            };
+            if let Ok(handler) = self.inner.tools.handler(&tool_id) {
+                registry.register(Arc::new(SkillToolHandler::new(binding.clone(), handler)));
+                active_skill_tools.insert(tool_id.clone());
+            }
+        }
+        if request.plan_mode {
+            registry.retain_plan_mode();
+            active_skill_tools.retain(|tool_id| registry.contains(tool_id));
+        }
+        Ok(ExecutionPreparation {
+            registry,
+            snapshot,
+            skill_tools_active: !active_skill_tools.is_empty(),
+            tool_context,
+        })
+    }
+
+    fn registry_for(&self, grants: &[String]) -> Result<ToolRegistry, AgentError> {
+        let mut registry = ToolRegistry::default();
+        for descriptor in self.inner.tools.list() {
+            if !grants.contains(&descriptor.id) {
+                continue;
+            }
+            registry.register(Arc::new(DescriptorToolHandler::new(
+                self.inner.tools.handler(&descriptor.id)?,
+                descriptor.classification(),
+            )));
+        }
+        Ok(registry)
+    }
+
+    async fn execute(
+        self,
+        record: RunRecord,
+        provider: Arc<dyn ChatProvider>,
+        execution: ExecutionPreparation,
+        cancellation: CancellationToken,
+    ) {
+        let run_id = record.id.clone();
+        self.inner.executing.insert(run_id.clone());
+        if let Err(error) = self.inner.store.mark_running(&run_id) {
+            tracing::error!(%error, %run_id, "failed to mark run running");
+        }
+        let errors = Arc::new(Mutex::new(vec![]));
+        let stream = Arc::new(StoreEventSink {
+            store: self.inner.store.clone(),
+            notifications: self.inner.notifications.clone(),
+            errors: errors.clone(),
+        });
+        let log = Arc::new(StoreTurnLog {
+            store: self.inner.store.clone(),
+            run_id: run_id.clone(),
+            errors: errors.clone(),
+        });
+        let runner = TurnRunner {
+            provider,
+            stream: stream.clone(),
+            log: log.clone(),
+            registry: execution.registry,
+            approval: self
+                .inner
+                .approval
+                .read()
+                .expect("approval factory lock")
+                .as_ref()
+                .map(|factory| factory.for_run(&resolve_context(&record.request), &record.id)),
+            observer: self
+                .inner
+                .tool_observer
+                .read()
+                .expect("tool observer lock")
+                .clone(),
+        };
+        stream.publish(
+            &record.request.external_session_id,
+            &run_id,
+            "turn.started",
+            serde_json::json!({"turnId":record.request.external_turn_id,"agentId":record.request.agent_id,"goal":record.request.goal}),
+        );
+        stream.publish(
+            &record.request.external_session_id,
+            &run_id,
+            "user.message",
+            user_message_payload(&record.request.goal, &record.request.attachments),
+        );
+        log.append("user", serde_json::json!({"content":record.request.goal}));
+        let system = agent_runtime::prompt::build_system_prompt_with_checkpoint_env(
+            &record.request.system_prompt,
+            &execution.snapshot.skills,
+            &record.request.checkpoint,
+            &format_active_todos(&record.request.checkpoint_todos),
+            &format_file_changes(&record.request.checkpoint_file_changes),
+            Some(&record.request.runtime_environment),
+        );
+        let mut messages = vec![llm_types::Message::new(
+            llm_types::Role::System,
+            vec![llm_types::ContentPart::text(system)],
+        )];
+        messages.extend(history_to_messages(&record.request.history));
+        messages.push(agent_runtime::user_message_with_attachments(
+            &record.request.goal,
+            &record.request.attachments,
+        ));
+        let context = TurnContext {
+            session_id: record.request.external_session_id.clone(),
+            turn_id: run_id.clone(),
+            agent_id: record.request.agent_id.clone(),
+            model: record.request.model_id.clone(),
+            max_steps: record.request.max_steps,
+            messages,
+            tools: vec![],
+            turn_context: record.request.context.clone(),
+            steers: self
+                .inner
+                .steers
+                .read()
+                .expect("steer factory lock")
+                .as_ref()
+                .map(|factory| factory.for_run(&resolve_context(&record.request))),
+            active_skills: execution.snapshot.skills,
+            skill_tools_active: execution.skill_tools_active,
+            plan_mode: record.request.plan_mode,
+            tool_context: execution.tool_context,
+        };
+        let outcome = runner.run(context, self.run_config(), cancellation).await;
+        match &outcome {
+            Ok(report) => {
+                if record.request.agent_mode != "subagent" {
+                    stream.publish(
+                        &record.request.external_session_id,
+                        &run_id,
+                        "session.completed",
+                        serde_json::json!({"summary": report.summary, "status": report.status}),
+                    );
+                }
+            }
+            Err(error) => {
+                let already_failed = self
+                    .inner
+                    .store
+                    .events(&run_id, 0)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|event| event.kind == "turn.failed");
+                if !already_failed {
+                    let (status, summary) = match error {
+                        RunError::Cancelled => ("cancelled", "cancelled".to_string()),
+                        other => ("failed", other.to_string()),
+                    };
+                    stream.publish(
+                        &record.request.external_session_id,
+                        &run_id,
+                        "turn.failed",
+                        serde_json::json!({
+                            "turnId": record.request.external_turn_id,
+                            "status": status,
+                            "summary": summary,
+                        }),
+                    );
+                }
+            }
+        }
+        self.finish_execution(run_id, outcome, errors);
+    }
+
+    async fn execute_resume(
+        self,
+        record: RunRecord,
+        provider: Arc<dyn ChatProvider>,
+        execution: ExecutionPreparation,
+        cancellation: CancellationToken,
+    ) {
+        let run_id = record.id.clone();
+        self.inner.executing.insert(run_id.clone());
+        let errors = Arc::new(Mutex::new(vec![]));
+        let stream = Arc::new(StoreEventSink {
+            store: self.inner.store.clone(),
+            notifications: self.inner.notifications.clone(),
+            errors: errors.clone(),
+        });
+        let log = Arc::new(StoreTurnLog {
+            store: self.inner.store.clone(),
+            run_id: run_id.clone(),
+            errors: errors.clone(),
+        });
+        let tools = execution.registry.schemas();
+        let runner = TurnRunner {
+            provider,
+            stream: stream.clone(),
+            log,
+            registry: execution.registry,
+            approval: self
+                .inner
+                .approval
+                .read()
+                .expect("approval factory lock")
+                .as_ref()
+                .map(|factory| factory.for_run(&resolve_context(&record.request), &record.id)),
+            observer: self
+                .inner
+                .tool_observer
+                .read()
+                .expect("tool observer lock")
+                .clone(),
+        };
+        let steers = self
+            .inner
+            .steers
+            .read()
+            .expect("steer factory lock")
+            .as_ref()
+            .map(|factory| factory.for_run(&resolve_context(&record.request)));
+        let checkpoint = self
+            .inner
+            .store
+            .checkpoint(&record.request.external_session_id)
+            .unwrap_or(None);
+        let (checkpoint_text, active_todos, file_changes) = match &checkpoint {
+            Some(checkpoint) => (
+                checkpoint.summary.clone(),
+                format_active_todos(&checkpoint.todos),
+                format_file_changes(&checkpoint.file_changes),
+            ),
+            None => (
+                record.request.checkpoint.clone(),
+                format_active_todos(&record.request.checkpoint_todos),
+                format_file_changes(&record.request.checkpoint_file_changes),
+            ),
+        };
+        let (history, history_includes_current) =
+            retained_resume_history(&self.inner.store, &record, checkpoint.as_ref())
+                .unwrap_or_else(|_| (history_to_messages(&record.request.history), false));
+        let outcome = resume_turn_with_spec(
+            self.inner.store.clone(),
+            stream,
+            &runner,
+            &record.request.external_session_id,
+            &run_id,
+            ResumeSpec {
+                model: record.request.model_id,
+                max_steps: record.request.max_steps,
+                tools,
+                turn_context: record.request.context,
+                history,
+                history_includes_current,
+                attachments: record.request.attachments.clone(),
+                persona: record.request.system_prompt,
+                checkpoint: checkpoint_text,
+                active_todos,
+                file_changes,
+                active_skills: execution.snapshot.skills,
+                skill_tools_active: execution.skill_tools_active,
+                plan_mode: record.request.plan_mode,
+                steers,
+                tool_context: execution.tool_context,
+            },
+            self.run_config(),
+            cancellation,
+        )
+        .await;
+        self.finish_execution(run_id, outcome, errors);
+    }
+
+    fn finish_execution(
+        &self,
+        run_id: String,
+        outcome: Result<agent_runtime::RunReport, RunError>,
+        errors: Arc<Mutex<Vec<String>>>,
+    ) {
+        let persistence_errors = errors.lock().expect("run persistence errors").clone();
+        let outcome = match self.inner.store.get(&run_id) {
+            Ok(record) if record.status == "cancelled" => Err(RunError::Cancelled),
+            _ => outcome,
+        };
+        let mut result = match outcome {
+            Ok(report) => RunResult {
+                run_id: run_id.clone(),
+                status: if report.status == "done" {
+                    "completed".into()
+                } else {
+                    "failed".into()
+                },
+                summary: report.summary,
+                confidence: report.confidence,
+                steps_used: report.steps_used,
+                max_prompt_tokens: report.max_prompt_tokens,
+            },
+            Err(RunError::Cancelled) => RunResult {
+                run_id: run_id.clone(),
+                status: "cancelled".into(),
+                summary: "cancelled".into(),
+                confidence: 0.0,
+                steps_used: 0,
+                max_prompt_tokens: 0,
+            },
+            Err(error) => RunResult {
+                run_id: run_id.clone(),
+                status: "failed".into(),
+                summary: error.to_string(),
+                confidence: 0.0,
+                steps_used: 0,
+                max_prompt_tokens: 0,
+            },
+        };
+        if !persistence_errors.is_empty() {
+            result.status = "failed".into();
+            result.summary = format!(
+                "event persistence failed: {}",
+                persistence_errors.join("; ")
+            );
+        }
+        if let Err(error) = self.inner.store.finish(&result) {
+            tracing::error!(%error, %run_id, "failed to persist run result");
+        }
+        self.inner.active.remove(&run_id);
+        self.inner.executing.remove(&run_id);
+        notify(&self.inner.notifications);
+    }
+}
+
+fn retained_resume_history(
+    store: &SqliteRunStore,
+    record: &RunRecord,
+    checkpoint: Option<&AgentCheckpoint>,
+) -> Result<(Vec<llm_types::Message>, bool), AgentError> {
+    let runs = store.session_runs(&record.request.external_session_id)?;
+    if runs.len() <= 1 && !record.request.history.is_empty() {
+        return Ok((history_to_messages(&record.request.history), false));
+    }
+    let retain_from = checkpoint
+        .map(|value| value.retain_from_turn_id.as_str())
+        .unwrap_or_default();
+    let skip = checkpoint
+        .map(|value| value.retain_skip_messages)
+        .unwrap_or(0);
+    let mut messages = Vec::new();
+    for run in runs {
+        let turn_id = run.request.external_turn_id;
+        if !retain_from.is_empty() && turn_id.as_str() < retain_from {
+            continue;
+        }
+        let entries = store.turn_log(&run.id)?;
+        let mut retained = turn_log_to_history(&entries);
+        if turn_id == retain_from && skip > 0 {
+            if skip >= retained.len() {
+                continue;
+            }
+            retained = retained.into_iter().skip(skip).collect();
+        }
+        messages.extend(keep_complete_turn_pairs(retained));
+    }
+    Ok((history_to_messages(&messages), true))
+}
+
+fn recall_from_entries(
+    entries: &[AgentTurnLogEntry],
+    turn_id: &str,
+    call_id: &str,
+) -> Option<agent_core::AgentToolResultRecall> {
+    let mut last = None;
+    for entry in entries {
+        if entry.kind != "tool_result" {
+            continue;
+        }
+        if entry.data["call_id"].as_str().unwrap_or_default() != call_id {
+            continue;
+        }
+        let output = entry.data["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let ingest_truncated =
+            output.contains("\n...[truncated, ") && output.contains(" total chars]");
+        last = Some(agent_core::AgentToolResultRecall {
+            turn_id: turn_id.to_string(),
+            call_id: call_id.to_string(),
+            tool_name: entry.data["name"].as_str().unwrap_or_default().to_string(),
+            output,
+            ingest_truncated,
+        });
+    }
+    last
+}
+
+fn resolve_context(request: &SubmitRun) -> RunResolveContext {
+    RunResolveContext {
+        external_session_id: request.external_session_id.clone(),
+        external_turn_id: request.external_turn_id.clone(),
+        agent_id: request.agent_id.clone(),
+        agent_mode: request.agent_mode.clone(),
+        project_id: request.project_id.clone(),
+        settings_scope: request.settings_scope.clone(),
+        provider_id: request.provider_id.clone(),
+        model_id: request.model_id.clone(),
+        context: request.context.clone(),
+        plan_mode: request.plan_mode,
+        turn_path: request.turn_path.clone(),
+        skill_grants: request.skill_grants.clone(),
+    }
+}
+
+fn validate_run(request: &SubmitRun) -> Result<(), AgentError> {
+    if request.command_id.is_empty() {
+        return Err(AgentError::InvalidRun("command_id is required".into()));
+    }
+    if request.goal.is_empty() {
+        return Err(AgentError::InvalidRun("goal is required".into()));
+    }
+    if request.provider_id.is_empty() || request.model_id.is_empty() {
+        return Err(AgentError::InvalidRun(
+            "provider_id and model_id are required".into(),
+        ));
+    }
+    Ok(())
+}
+fn accepted(record: RunRecord) -> RunAccepted {
+    RunAccepted {
+        run_id: record.id,
+        command_id: record.command_id,
+        status: record.status,
+    }
+}
+fn user_message_payload(
+    goal: &str,
+    attachments: &[agent_core::AgentAttachment],
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({"content": goal});
+    let mut items = vec![];
+    for attachment in attachments {
+        if attachment.data.is_empty() {
+            continue;
+        }
+        let mut item = serde_json::Map::new();
+        let kind = if attachment.kind.is_empty() {
+            "image"
+        } else {
+            attachment.kind.as_str()
+        };
+        item.insert("type".into(), serde_json::json!(kind));
+        if !attachment.name.is_empty() {
+            item.insert("name".into(), serde_json::json!(attachment.name));
+        }
+        let mime = if attachment.mime_type.is_empty() {
+            "image/png"
+        } else {
+            attachment.mime_type.as_str()
+        };
+        if !attachment.mime_type.is_empty() {
+            item.insert("mimeType".into(), serde_json::json!(attachment.mime_type));
+        }
+        item.insert(
+            "dataUrl".into(),
+            serde_json::json!(format!("data:{mime};base64,{}", attachment.data)),
+        );
+        items.push(serde_json::Value::Object(item));
+    }
+    if !items.is_empty() {
+        payload["attachments"] = serde_json::json!(items);
+    }
+    payload
+}
+
+fn notify(sender: &tokio::sync::watch::Sender<u64>) {
+    let next = sender.borrow().wrapping_add(1);
+    sender.send_replace(next);
+}
+
+struct StoreEventSink {
+    store: Arc<SqliteRunStore>,
+    notifications: tokio::sync::watch::Sender<u64>,
+    errors: Arc<Mutex<Vec<String>>>,
+}
+impl EventSink for StoreEventSink {
+    fn publish(&self, _session_id: &str, turn_id: &str, kind: &str, payload: Value) {
+        match self.store.append_event(turn_id, kind, &payload) {
+            Ok(_) => notify(&self.notifications),
+            Err(error) => {
+                self.errors
+                    .lock()
+                    .expect("run persistence errors")
+                    .push(error.to_string());
+            }
+        }
+    }
+    fn events_since(&self, session_id: &str) -> Vec<Value> {
+        let Ok(runs) = self.store.session_runs(session_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for run in runs {
+            let Ok(events) = self.store.events(&run.id, 0) else {
+                continue;
+            };
+            for event in events {
+                out.push(serde_json::json!({
+                    "runId":run.id,
+                    "sessionId":session_id,
+                    "turnId":run.id,
+                    "seq":event.seq,
+                    "type":event.kind,
+                    "payload":event.payload,
+                }));
+            }
+        }
+        out
+    }
+}
+struct EmbeddedResumeHandler {
+    agent: EmbeddedAgent,
+}
+#[async_trait]
+impl ResumeHandler for EmbeddedResumeHandler {
+    async fn resume(&self, _session_id: &str, turn_id: &str) -> Result<(), RunError> {
+        self.agent
+            .resume(turn_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| RunError::Tool(error.to_string()))
+    }
+}
+
+struct StoreTurnLog {
+    store: Arc<SqliteRunStore>,
+    run_id: String,
+    errors: Arc<Mutex<Vec<String>>>,
+}
+impl TurnLog for StoreTurnLog {
+    fn append(&self, kind: &str, data: Value) {
+        if let Err(error) = self.store.append_turn_log(&self.run_id, kind, &data) {
+            self.errors
+                .lock()
+                .expect("run persistence errors")
+                .push(error.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_runtime::trace::{TraceChatProvider, TraceToolHandler};
+    use futures_util::StreamExt;
+    use serde_json::json;
+
+    struct FixedProviderFactory {
+        provider: Arc<TraceChatProvider>,
+    }
+    #[async_trait]
+    impl RunProviderFactory for FixedProviderFactory {
+        async fn provider_for(
+            &self,
+            _run: &SubmitRun,
+            _snapshot: Option<&Value>,
+        ) -> Result<ProviderPreparation, AgentError> {
+            Ok(ProviderPreparation {
+                provider: self.provider.clone(),
+                snapshot: None,
+            })
+        }
+    }
+
+    struct TestSkillProvider {
+        reads: Arc<Mutex<Vec<agent_core::SkillReadRequest>>>,
+    }
+    #[async_trait]
+    impl SkillProvider for TestSkillProvider {
+        async fn resolve(&self, context: &RunResolveContext) -> Result<SkillSnapshot, AgentError> {
+            assert_eq!(context.project_id, "project-1");
+            assert_eq!(context.skill_grants, vec!["alpha", "beta"]);
+            Ok(SkillSnapshot {
+                skills: vec![
+                    agent_core::SkillDescriptor {
+                        id: "beta".into(),
+                        name: "Beta".into(),
+                        description: "B".into(),
+                        path: "{project}/skills/beta".into(),
+                        tool_ids: vec!["skill_tool".into()],
+                    },
+                    agent_core::SkillDescriptor {
+                        id: "alpha".into(),
+                        name: "Alpha".into(),
+                        description: "A & <A>".into(),
+                        path: "{project}/skills/alpha".into(),
+                        ..Default::default()
+                    },
+                ],
+                tool_bindings: vec![agent_core::SkillToolBinding {
+                    tool_id: "skill_tool".into(),
+                    risk_level: "low".into(),
+                }],
+                spec_version: 1,
+                spec_hash: "skills-v1".into(),
+            })
+        }
+        async fn read(
+            &self,
+            request: agent_core::SkillReadRequest,
+        ) -> Result<agent_core::SkillResource, AgentError> {
+            self.reads.lock().unwrap().push(request.clone());
+            assert_eq!(request.path, "{project}/skills/beta");
+            assert_eq!(request.scope.project_id, "project-1");
+            Ok(agent_core::SkillResource {
+                content: "FULL SKILL BODY".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn skills_are_injected_read_on_demand_and_bound_to_tools() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            llm_types::ChatResponse {
+                tool_calls: vec![llm_types::ToolCall::new(
+                    "read-skill-id",
+                    "read_skill",
+                    json!({"path":"{project}/skills/beta"}),
+                )],
+                ..Default::default()
+            },
+            TraceChatProvider::text("skill done"),
+        ]));
+        let skill_provider = Arc::new(TestSkillProvider {
+            reads: Arc::new(Mutex::new(vec![])),
+        });
+        let agent = EmbeddedAgent::new(
+            Arc::new(SqliteRunStore::in_memory().unwrap()),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        )
+        .with_skill_provider(skill_provider.clone());
+        agent
+            .register_tool(
+                ToolDescriptor {
+                    id: "skill_tool".into(),
+                    name: "skill_tool".into(),
+                    description: "Skill tool".into(),
+                    parameters: json!({"type":"object"}),
+                    risk_level: "low".into(),
+                    kind: agent_core::ToolKind::Utility,
+                    access: vec![],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                    executor_url: "local://skill_tool".into(),
+                    scope: "test".into(),
+                    version: 1,
+                    enabled: true,
+                    source: "external".into(),
+                },
+                Arc::new(TraceToolHandler::new("skill_tool")),
+            )
+            .unwrap();
+        let result = agent
+            .submit_and_wait(SubmitRun {
+                command_id: "skill-command".into(),
+                external_session_id: "session-1".into(),
+                external_turn_id: "turn-1".into(),
+                agent_id: "agent-1".into(),
+                provider_id: "mock".into(),
+                model_id: "mock/model".into(),
+                project_id: "project-1".into(),
+                skill_grants: vec!["alpha".into(), "beta".into()],
+                goal: "use a skill".into(),
+                max_steps: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.status, "completed");
+        assert_eq!(result.summary, "skill done");
+        let exchanges = provider.exchanges();
+        assert_eq!(exchanges.len(), 2);
+        let first = exchanges[0].request.to_string();
+        assert!(first.contains("<available_skills>"));
+        assert!(first.find("alpha").unwrap() < first.find("beta").unwrap());
+        assert!(first.contains("A &amp; &lt;A&gt;"));
+        assert!(!first.contains("FULL SKILL BODY"));
+        assert!(first.contains("read_skill"));
+        assert!(first.contains("skill_tool"));
+        assert!(exchanges[1].request.to_string().contains("FULL SKILL BODY"));
+        let events = agent.events(&result.run_id, 0).unwrap();
+        assert!(events.iter().any(|event| {
+            event.kind == "tool.completed" && event.payload["output"] == "FULL SKILL BODY"
+        }));
+        for name in ["Alpha", "Beta"] {
+            assert!(events.iter().any(|event| {
+                event.kind == "capability.activated"
+                    && event.payload["name"] == name
+                    && event.payload["kind"] == "skill"
+            }));
+        }
+        assert_eq!(skill_provider.reads.lock().unwrap().len(), 1);
+    }
+    #[tokio::test]
+    async fn plan_mode_injects_prompt_and_filters_mutating_tools() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("plan"),
+            TraceChatProvider::text("execute"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            Arc::new(SqliteRunStore::in_memory().unwrap()),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        for name in ["table_upsert", "table_get", "custom_read", "custom_write"] {
+            agent
+                .register_tool(
+                    ToolDescriptor {
+                        id: name.into(),
+                        name: name.into(),
+                        description: name.into(),
+                        parameters: json!({"type":"object"}),
+                        risk_level: "low".into(),
+                        kind: if matches!(name, "table_get" | "custom_read") {
+                            agent_core::ToolKind::Read
+                        } else {
+                            agent_core::ToolKind::Write
+                        },
+                        access: vec![agent_core::ToolAccess::ExternalState],
+                        trust: agent_core::ToolTrust::TrustedLocal,
+                        executor_url: format!("local://{name}"),
+                        scope: "test".into(),
+                        version: 1,
+                        enabled: true,
+                        source: "external".into(),
+                    },
+                    Arc::new(TraceToolHandler::new(name)),
+                )
+                .unwrap();
+        }
+        let mut plan_run_id = String::new();
+        for (command_id, plan_mode) in [("plan-command", true), ("execute-command", false)] {
+            let result = agent
+                .submit_and_wait(SubmitRun {
+                    command_id: command_id.into(),
+                    external_session_id: "session-1".into(),
+                    external_turn_id: command_id.into(),
+                    agent_id: "agent-1".into(),
+                    provider_id: "mock".into(),
+                    model_id: "mock/model".into(),
+                    goal: "inspect".into(),
+                    context: "test-context".into(),
+                    plan_mode,
+                    max_steps: 5,
+                    tool_grants: vec![
+                        "table_upsert".into(),
+                        "table_get".into(),
+                        "custom_read".into(),
+                        "custom_write".into(),
+                    ],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if plan_mode {
+                plan_run_id = result.run_id;
+            }
+        }
+        let exchanges = provider.exchanges();
+        let plan_tools = exchanges[0].request["Tools"].to_string();
+        assert!(!plan_tools.contains("table_upsert"));
+        assert!(plan_tools.contains("table_get"));
+        assert!(plan_tools.contains("custom_read"));
+        assert!(!plan_tools.contains("custom_write"));
+        let context = exchanges[0].request["Messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["Content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(context.contains("<plan-mode>"));
+        assert!(context.find("</turn-context>").unwrap() < context.find("<plan-mode>").unwrap());
+        let execute_tools = exchanges[1].request["Tools"].to_string();
+        assert!(execute_tools.contains("table_upsert"));
+        assert!(execute_tools.contains("custom_write"));
+        let logs = agent.turn_log(&plan_run_id).unwrap();
+        assert!(!logs
+            .iter()
+            .any(|entry| entry.data.to_string().contains("<plan-mode>")));
+    }
+    #[tokio::test]
+    async fn resume_keeps_session_history_and_does_not_dedupe_current_goal_across_turns() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("done"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        store
+            .create_run(&RunRecord {
+                id: "run-history".into(),
+                command_id: "history-command".into(),
+                request: SubmitRun {
+                    command_id: "history-command".into(),
+                    external_session_id: "session-1".into(),
+                    external_turn_id: "turn-2".into(),
+                    agent_id: "agent-1".into(),
+                    provider_id: "mock".into(),
+                    model_id: "mock/model".into(),
+                    goal: "hi".into(),
+                    history: vec![
+                        agent_core::AgentMessage {
+                            role: "user".into(),
+                            content: "hi".into(),
+                            ..Default::default()
+                        },
+                        agent_core::AgentMessage {
+                            role: "assistant".into(),
+                            content: "old answer".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    attachments: vec![agent_core::AgentAttachment {
+                        mime_type: "image/png".into(),
+                        data: "aGk=".into(),
+                        ..Default::default()
+                    }],
+                    max_steps: 5,
+                    ..Default::default()
+                },
+                provider_snapshot: None,
+                status: "running".into(),
+                result: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .append_turn_log("run-history", "assistant", &json!({"content":"unfinished"}))
+            .unwrap();
+        agent.resume("run-history").await.unwrap();
+        assert_eq!(
+            agent.wait_result("run-history").await.unwrap().status,
+            "completed"
+        );
+        let exchanges = provider.exchanges();
+        let messages = exchanges[0].request["Messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["Content"] == "hi")
+                .count(),
+            2
+        );
+        assert!(messages
+            .iter()
+            .any(|message| message["Content"] == "old answer"));
+        assert_eq!(messages.last().unwrap()["Content"], "hi");
+        // Go ResumeTurn appends a crash-recovered goal without replaying stale
+        // v1 attachment blobs from the request.
+        assert!(messages.last().unwrap()["Parts"].is_null());
+    }
+    #[tokio::test]
+    async fn startup_recovery_closes_tool_pairs_resumes_and_fails_empty_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteRunStore::open(temp.path().join("agent.db")).unwrap());
+        let request = SubmitRun {
+            command_id: "recovery-command".into(),
+            external_session_id: "session-recovery".into(),
+            external_turn_id: "external-turn".into(),
+            agent_id: "agent-1".into(),
+            provider_id: "mock".into(),
+            model_id: "mock/model".into(),
+            goal: "hi".into(),
+            system_prompt: "persona".into(),
+            checkpoint: "checkpoint".into(),
+            max_steps: 5,
+            tool_grants: vec!["echo".into()],
+            ..Default::default()
+        };
+        for (id, command_id) in [
+            ("run-crash", "recovery-command"),
+            ("run-empty", "empty-command"),
+        ] {
+            store
+                .create_run(&RunRecord {
+                    id: id.into(),
+                    command_id: command_id.into(),
+                    request: SubmitRun {
+                        command_id: command_id.into(),
+                        ..request.clone()
+                    },
+                    provider_snapshot: None,
+                    status: "running".into(),
+                    result: None,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+        }
+        store
+            .append_turn_log("run-crash", "user", &json!({"content":"hi"}))
+            .unwrap();
+        store
+            .append_turn_log(
+                "run-crash",
+                "assistant",
+                &json!({"tool_calls":[{"id":"echo-id","name":"echo","arguments":{}}]}),
+            )
+            .unwrap();
+
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("resumed"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        agent
+            .register_tool(
+                ToolDescriptor {
+                    id: "echo".into(),
+                    name: "echo".into(),
+                    description: "Echo locally".into(),
+                    parameters: json!({"type":"object"}),
+                    risk_level: "low".into(),
+                    kind: agent_core::ToolKind::Utility,
+                    access: vec![],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                    executor_url: "local://echo".into(),
+                    scope: "test".into(),
+                    version: 1,
+                    enabled: true,
+                    source: "external".into(),
+                },
+                Arc::new(TraceToolHandler::new("echo")),
+            )
+            .unwrap();
+        assert_eq!(agent.recover_running().await.unwrap(), 2);
+        let resumed = agent.wait_result("run-crash").await.unwrap();
+        assert_eq!(resumed.status, "completed");
+        assert_eq!(resumed.summary, "resumed");
+        let empty = agent.wait_result("run-empty").await.unwrap();
+        assert_eq!(empty.status, "failed");
+        assert_eq!(empty.summary, "expired (process restarted)");
+
+        let entries = agent.turn_log("run-crash").unwrap();
+        assert!(entries.iter().any(|entry| {
+            entry.kind == "tool_result" && entry.data["output"] == "expired (process restarted)"
+        }));
+        let events = agent.events("run-crash", 0).unwrap();
+        assert!(events.iter().any(|event| {
+            event.kind == "tool.error" && event.payload["error"] == "expired (process restarted)"
+        }));
+        assert!(events.iter().any(|event| event.kind == "turn.started"));
+        assert!(events.iter().any(|event| event.kind == "session.completed"));
+        let exchanges = provider.exchanges();
+        assert_eq!(exchanges.len(), 1);
+        let request_json = exchanges[0].request.to_string();
+        assert!(request_json.contains("expired (process restarted)"));
+        assert!(request_json.contains("persona"));
+        assert!(request_json.contains("checkpoint"));
+        assert!(agent.running().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn running_run_can_be_cancelled_and_result_is_durable() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::tool_call("wait-id", "wait"),
+        ]));
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let agent = EmbeddedAgent::new(
+            store,
+            Arc::new(FixedProviderFactory { provider }),
+            Arc::new(ToolCatalog::default()),
+        );
+        agent
+            .register_tool(
+                ToolDescriptor {
+                    id: "wait".into(),
+                    name: "wait".into(),
+                    description: "Wait locally".into(),
+                    parameters: json!({"type":"object"}),
+                    risk_level: "low".into(),
+                    kind: agent_core::ToolKind::Utility,
+                    access: vec![],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                    executor_url: "local://wait".into(),
+                    scope: "test".into(),
+                    version: 1,
+                    enabled: true,
+                    source: "external".into(),
+                },
+                Arc::new(TraceToolHandler {
+                    name: "wait".into(),
+                    delay_ms: 5_000,
+                    ..TraceToolHandler::new("wait")
+                }),
+            )
+            .unwrap();
+        let accepted = agent
+            .submit(SubmitRun {
+                command_id: "cancel-command".into(),
+                external_session_id: "session-1".into(),
+                external_turn_id: "turn-1".into(),
+                agent_id: "agent-1".into(),
+                provider_id: "mock".into(),
+                model_id: "mock/model".into(),
+                goal: "wait".into(),
+                max_steps: 5,
+                tool_grants: vec!["wait".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut started = false;
+        for _ in 0..100 {
+            if agent
+                .events(&accepted.run_id, 0)
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "tool.running")
+            {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started, "tool did not start");
+        assert!(agent.cancel(&accepted.run_id).unwrap());
+        let result = agent.wait_result(&accepted.run_id).await.unwrap();
+        assert_eq!(result.status, "cancelled");
+        assert!(!agent.cancel(&accepted.run_id).unwrap());
+        assert_eq!(agent.result(&accepted.run_id).unwrap(), Some(result));
+    }
+    #[tokio::test]
+    async fn embedded_submit_events_result_and_local_tool_form_a_durable_closed_loop() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::tool_call("echo-id", "echo"),
+            TraceChatProvider::text("done"),
+        ]));
+        let tools = Arc::new(ToolCatalog::default());
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory { provider }),
+            tools,
+        );
+        agent
+            .register_tool(
+                ToolDescriptor {
+                    id: "echo".into(),
+                    name: "echo".into(),
+                    description: "Echo locally".into(),
+                    parameters: json!({"type":"object"}),
+                    risk_level: "low".into(),
+                    kind: agent_core::ToolKind::Utility,
+                    access: vec![],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                    executor_url: "local://echo".into(),
+                    scope: "test".into(),
+                    version: 1,
+                    enabled: true,
+                    source: "external".into(),
+                },
+                Arc::new(TraceToolHandler::new("echo")),
+            )
+            .unwrap();
+        let request = SubmitRun {
+            command_id: "command-1".into(),
+            external_session_id: "session-1".into(),
+            external_turn_id: "turn-1".into(),
+            agent_id: "agent-1".into(),
+            provider_id: "mock".into(),
+            model_id: "mock/model".into(),
+            goal: "hi".into(),
+            max_steps: 5,
+            tool_grants: vec!["echo".into()],
+            ..Default::default()
+        };
+        let accepted = agent.submit(request.clone()).await.unwrap();
+        assert_eq!(agent.submit(request).await.unwrap(), accepted);
+        let result = agent.wait_result(&accepted.run_id).await.unwrap();
+        assert_eq!(result.status, "completed");
+        assert_eq!(result.summary, "done");
+        let events: Vec<_> = agent
+            .subscribe(&accepted.run_id, 0)
+            .unwrap()
+            .map(|event| event.unwrap())
+            .collect()
+            .await;
+        assert!(events.iter().any(|event| {
+            event.kind == "tool.completed" && event.payload["output"] == "echo-ok"
+        }));
+        assert_eq!(events[events.len() - 2].kind, "turn.ended");
+        assert_eq!(events.last().unwrap().kind, "session.completed");
+        assert_eq!(agent.turn_log(&accepted.run_id).unwrap().len(), 4);
+        assert_eq!(store.pending_outbox().unwrap().len(), events.len());
+        assert!(agent.running().unwrap().is_empty());
+        assert!(!agent.cancel(&accepted.run_id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn tool_context_and_workspace_are_injected_without_argument_pollution() {
+        use agent_core::{RunResolveContext, Workspace, WorkspaceContext, WorkspaceResolver};
+        use tokio_util::sync::CancellationToken;
+
+        struct TestWorkspace {
+            context: WorkspaceContext,
+        }
+        impl Workspace for TestWorkspace {
+            fn context(&self) -> &WorkspaceContext {
+                &self.context
+            }
+            fn resolve_path(
+                &self,
+                path: &str,
+                _mutable: bool,
+            ) -> Result<std::path::PathBuf, String> {
+                Ok(self.context.root.join(path))
+            }
+        }
+        struct TestResolver {
+            root: std::path::PathBuf,
+        }
+        impl WorkspaceResolver for TestResolver {
+            fn resolve(&self, context: &RunResolveContext) -> Option<Arc<dyn Workspace>> {
+                assert_eq!(context.project_id, "project-1");
+                Some(Arc::new(TestWorkspace {
+                    context: WorkspaceContext {
+                        root: self.root.clone(),
+                    },
+                }))
+            }
+        }
+        struct CaptureHandler {
+            seen: Arc<Mutex<Option<(agent_core::ToolContext, Value)>>>,
+        }
+        #[async_trait]
+        impl ToolHandler for CaptureHandler {
+            fn name(&self) -> &str {
+                "context_tool"
+            }
+            fn schema(&self) -> llm_types::Tool {
+                llm_types::Tool {
+                    name: "context_tool".into(),
+                    description: Some("capture context".into()),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+            async fn execute(
+                &self,
+                arguments: Value,
+                context: &agent_core::ToolContext,
+                _cancellation: CancellationToken,
+            ) -> Result<agent_runtime::ToolResult, RunError> {
+                *self.seen.lock().unwrap() = Some((context.clone(), arguments));
+                Ok(agent_runtime::ToolResult {
+                    content: "ctx-ok".into(),
+                    parts: vec![],
+                    meta: Value::Null,
+                })
+            }
+        }
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::tool_call("ctx-call", "context_tool"),
+            TraceChatProvider::text("done"),
+        ]));
+        let seen = Arc::new(Mutex::new(None));
+        let agent = EmbeddedAgent::new(
+            Arc::new(SqliteRunStore::in_memory().unwrap()),
+            Arc::new(FixedProviderFactory { provider }),
+            Arc::new(ToolCatalog::default()),
+        )
+        .with_workspace_resolver(Arc::new(TestResolver {
+            root: std::path::PathBuf::from("/tmp/test-workspace"),
+        }));
+        agent
+            .register_tool(
+                ToolDescriptor {
+                    id: "context_tool".into(),
+                    name: "context_tool".into(),
+                    description: "Capture context".into(),
+                    parameters: json!({"type":"object"}),
+                    risk_level: "low".into(),
+                    kind: agent_core::ToolKind::Read,
+                    access: vec![],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                    executor_url: "local://context_tool".into(),
+                    scope: "test".into(),
+                    version: 1,
+                    enabled: true,
+                    source: "builtin".into(),
+                },
+                Arc::new(CaptureHandler { seen: seen.clone() }),
+            )
+            .unwrap();
+        let result = agent
+            .submit_and_wait(SubmitRun {
+                command_id: "ctx-command".into(),
+                external_session_id: "session-ctx".into(),
+                external_turn_id: "turn-ctx".into(),
+                agent_id: "agent-ctx".into(),
+                agent_mode: "primary".into(),
+                provider_id: "mock".into(),
+                model_id: "model-x".into(),
+                settings_scope: "scope-1".into(),
+                project_id: "project-1".into(),
+                context: "turn-context".into(),
+                goal: "capture".into(),
+                max_steps: 5,
+                turn_path: vec![agent_core::TurnPathEntry {
+                    turn_id: "turn-ctx".into(),
+                    agent_id: "agent-ctx".into(),
+                }],
+                tool_grants: vec!["context_tool".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.summary, "done");
+        let (context, arguments) = seen.lock().unwrap().clone().expect("tool context captured");
+        assert_eq!(context.session_id, "session-ctx");
+        assert_eq!(context.turn_id, "turn-ctx");
+        assert_eq!(context.call_id, "ctx-call");
+        assert_eq!(context.agent_id, "agent-ctx");
+        assert_eq!(context.agent_mode, "primary");
+        assert_eq!(context.project_id, "project-1");
+        assert_eq!(context.settings_scope, "scope-1");
+        assert_eq!(context.model_ref(), "mock/model-x");
+        assert_eq!(context.context, "turn-context");
+        assert!(!context.plan_mode);
+        assert_eq!(context.turn_path.len(), 1);
+        let workspace = context.require_workspace().unwrap();
+        assert_eq!(
+            workspace.context().root,
+            std::path::PathBuf::from("/tmp/test-workspace")
+        );
+        assert!(arguments
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| !key.starts_with("__")));
+    }
+
+    #[tokio::test]
+    async fn resume_reloads_session_turn_logs_and_checkpoint_prompt_blocks() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let timestamp = agent_store::now_millis();
+        for (id, command, turn, status, result) in [
+            (
+                "run-1",
+                "cmd-1",
+                "turn-1",
+                "completed",
+                Some(RunResult {
+                    run_id: "run-1".into(),
+                    status: "completed".into(),
+                    summary: "first answer".into(),
+                    confidence: 0.8,
+                    steps_used: 1,
+                    max_prompt_tokens: 0,
+                }),
+            ),
+            ("run-2", "cmd-2", "turn-2", "running", None),
+        ] {
+            store
+                .create_run(&RunRecord {
+                    id: id.into(),
+                    command_id: command.into(),
+                    request: SubmitRun {
+                        command_id: command.into(),
+                        external_session_id: "session-1".into(),
+                        external_turn_id: turn.into(),
+                        agent_id: "agent-1".into(),
+                        provider_id: "mock".into(),
+                        model_id: "mock/model".into(),
+                        goal: if id == "run-1" {
+                            "first goal".into()
+                        } else {
+                            "second goal".into()
+                        },
+                        system_prompt: "persona".into(),
+                        max_steps: 5,
+                        ..Default::default()
+                    },
+                    provider_snapshot: None,
+                    status: status.into(),
+                    result,
+                    created_at: timestamp,
+                    updated_at: timestamp,
+                })
+                .unwrap();
+        }
+        store
+            .append_turn_log("run-1", "user", &json!({"content":"first goal"}))
+            .unwrap();
+        store
+            .append_turn_log("run-1", "assistant", &json!({"content":"first answer"}))
+            .unwrap();
+        store
+            .append_turn_log("run-2", "user", &json!({"content":"second goal"}))
+            .unwrap();
+        store
+            .append_turn_log(
+                "run-2",
+                "assistant",
+                &json!({"tool_calls":[{"id":"call-1","name":"write","arguments":{}}]}),
+            )
+            .unwrap();
+        store
+            .save_checkpoint(
+                "run-2",
+                &AgentCheckpoint {
+                    session_id: "session-1".into(),
+                    turn_id: "turn-2".into(),
+                    summary: "cp summary".into(),
+                    todos: vec![json!({"content":"ship","status":"in_progress","priority":"high"})],
+                    file_changes: vec![
+                        json!({"path":"a.rs","op":"update","tools":["edit"],"turnIds":["turn-1"]}),
+                    ],
+                    turn_count: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("resumed answer"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert_eq!(agent.recover_running().await.unwrap(), 1);
+        let result = agent.wait_result("run-2").await.unwrap();
+        assert_eq!(result.status, "completed");
+        assert_eq!(result.summary, "resumed answer");
+        let exchange = &provider.exchanges()[0];
+        let system = exchange.request["Messages"][0]["Content"].as_str().unwrap();
+        assert!(system.contains("<compaction-checkpoint>\ncp summary\n</compaction-checkpoint>"));
+        assert!(system.contains("<active-todos>\n1. [in_progress] ship (high)\n</active-todos>"));
+        assert!(system.contains("- update a.rs (edit) turns=turn-1"));
+        let messages = exchange.request["Messages"].as_array().unwrap();
+        let contents: Vec<&str> = messages
+            .iter()
+            .filter_map(|message| message["Content"].as_str())
+            .collect();
+        assert!(contents.contains(&"first goal"));
+        assert!(contents.contains(&"first answer"));
+        assert_eq!(
+            contents
+                .iter()
+                .filter(|content| **content == "second goal")
+                .count(),
+            1
+        );
+        assert!(contents.contains(&"expired (process restarted)"));
+        let log = store.turn_log("run-2").unwrap();
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[2].kind, "tool_result");
+        assert_eq!(log[3].data["content"], "resumed answer");
+    }
+
+    #[test]
+    fn cancel_eagerly_marks_session_runs_cancelled_and_late_finish_cannot_resurrect() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let timestamp = agent_store::now_millis();
+        for (id, turn) in [("run-a", "turn-a"), ("run-b", "turn-b")] {
+            store
+                .create_run(&RunRecord {
+                    id: id.into(),
+                    command_id: format!("cmd-{id}"),
+                    request: SubmitRun {
+                        command_id: format!("cmd-{id}"),
+                        external_session_id: "session-c".into(),
+                        external_turn_id: turn.into(),
+                        agent_id: "agent-1".into(),
+                        provider_id: "mock".into(),
+                        model_id: "mock/model".into(),
+                        goal: "goal".into(),
+                        ..Default::default()
+                    },
+                    provider_snapshot: None,
+                    status: "running".into(),
+                    result: None,
+                    created_at: timestamp,
+                    updated_at: timestamp,
+                })
+                .unwrap();
+        }
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::default()),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        let token_a = CancellationToken::new();
+        let token_b = CancellationToken::new();
+        agent.inner.active.insert("run-a".into(), token_a.clone());
+        agent.inner.active.insert("run-b".into(), token_b.clone());
+        assert!(agent.cancel("run-a").unwrap());
+        assert!(token_a.is_cancelled());
+        assert!(token_b.is_cancelled());
+        assert_eq!(store.get("run-a").unwrap().status, "cancelled");
+        assert_eq!(store.get("run-b").unwrap().status, "cancelled");
+        for (id, turn) in [("run-a", "turn-a"), ("run-b", "turn-b")] {
+            let events = store.events(id, 0).unwrap();
+            assert!(events.iter().any(|event| {
+                event.kind == "turn.failed"
+                    && event.payload["turnId"] == turn
+                    && event.payload["status"] == "cancelled"
+                    && event.payload["summary"] == "cancelled"
+            }));
+        }
+        agent.finish_execution(
+            "run-a".into(),
+            Ok(agent_runtime::RunReport {
+                status: "done".into(),
+                summary: "late".into(),
+                confidence: 0.8,
+                steps_used: 1,
+                max_prompt_tokens: 0,
+            }),
+            Arc::new(Mutex::new(vec![])),
+        );
+        let result = store.get("run-a").unwrap().result.unwrap();
+        assert_eq!(result.status, "cancelled");
+        assert_eq!(result.summary, "cancelled");
+    }
+}

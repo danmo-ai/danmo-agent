@@ -1,0 +1,30 @@
+[package]
+name = "agent-tool-registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+agent-core = { path = "../agent-core" }
+agent-runtime = { path = "../agent-runtime" }
+async-trait.workspace = true
+llm-types.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
+tonic.workspace = true
+tower = "0.5"
+hyper-util = { version = "0.1", features = ["tokio"] }
+uuid.workspace = true
+agent-proto = { path = "../agent-proto" }
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true
+tokio-stream = "0.1"
+wiremock.workspace = true
