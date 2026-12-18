@@ -79,7 +79,13 @@ pub fn filter_partial_tool_pairs(entries: Vec<Value>) -> Vec<Value> {
                     continue;
                 }
                 let content = string_field(entry.get("data"), "content");
-                if filtered.is_empty() && content.is_empty() {
+                let reasoning = string_field(entry.get("data"), "reasoning_content");
+                let redacted = string_field(entry.get("data"), "reasoning_redacted");
+                if filtered.is_empty()
+                    && content.is_empty()
+                    && reasoning.is_empty()
+                    && redacted.is_empty()
+                {
                     continue;
                 }
                 let mut copy_data = data.clone();
@@ -248,6 +254,23 @@ pub fn entries_to_messages(entries: &[Value]) -> Vec<Message> {
                 }
                 let mut message = Message::new(Role::Assistant, parts);
                 message.tool_calls = tool_calls_from_data(data);
+                message.reasoning = Some(llm_types::ReasoningReplay {
+                    text: data
+                        .and_then(|data| data.get("reasoning_content"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned),
+                    signature: data
+                        .and_then(|data| data.get("reasoning_signature"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned),
+                    redacted: data
+                        .and_then(|data| data.get("reasoning_redacted"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned),
+                });
                 out.push(message);
             }
             "tool_call" => {

@@ -757,7 +757,7 @@ pub async fn resume_turn_with_spec(
             user_payload["attachments"] = json!(items);
         }
     }
-    stream.publish(session_id, turn_id, "user.message", user_payload);
+    stream.resume_user(session_id, turn_id, user_payload);
     store.create_turn(TurnRecord {
         status: "running".into(),
         ..turn.clone()

@@ -169,7 +169,11 @@ impl TraceToolHandler {
             error: None,
             panic: None,
             classification: agent_core::ToolClassification {
-                kind: agent_core::ToolKind::Utility,
+                kind: if name == "ask_user" {
+                    agent_core::ToolKind::Interaction
+                } else {
+                    agent_core::ToolKind::Utility
+                },
                 access: vec![],
                 trust: agent_core::ToolTrust::TrustedLocal,
             },
@@ -426,6 +430,7 @@ fn go_usage(usage: &Usage) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ApprovalOutcome;
     use agent_core::diff;
 
     #[tokio::test]
@@ -942,6 +947,232 @@ mod tests {
             diff(&expected, &trace).differences
         );
     }
+    struct SessionApprovalHandler {
+        created: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl ApprovalHandler for SessionApprovalHandler {
+        async fn create_approval(
+            &self,
+            _tool: &str,
+            _description: &str,
+        ) -> Result<String, RunError> {
+            let mut created = self.created.lock().unwrap();
+            *created += 1;
+            Ok(format!("approval-{}", *created))
+        }
+
+        async fn wait_approval(
+            &self,
+            _approval_id: &str,
+            _cancellation: CancellationToken,
+        ) -> Result<bool, RunError> {
+            Ok(true)
+        }
+
+        async fn wait_approval_outcome(
+            &self,
+            _approval_id: &str,
+            _cancellation: CancellationToken,
+        ) -> Result<ApprovalOutcome, RunError> {
+            Ok(ApprovalOutcome {
+                approved: true,
+                scope: "session".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn session_approval_reuses_tool_grant_across_parallel_calls_and_turns() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::parallel_tool_calls(&[
+                ("external-1", "external_tool"),
+                ("external-2", "external_tool"),
+            ]),
+            TraceChatProvider::text("first done"),
+            TraceChatProvider::tool_call("external-3", "external_tool"),
+            TraceChatProvider::text("second done"),
+            TraceChatProvider::tool_call("external-4", "external_tool"),
+            TraceChatProvider::text("other session done"),
+        ]));
+        let stream = Arc::new(TraceEventSink::default());
+        let approval = Arc::new(SessionApprovalHandler {
+            created: Mutex::new(0),
+        });
+        let mut registry = crate::ToolRegistry::default();
+        registry.register(Arc::new(TraceToolHandler {
+            classification: agent_core::ToolClassification {
+                kind: agent_core::ToolKind::External,
+                access: vec![agent_core::ToolAccess::NetworkRead],
+                trust: agent_core::ToolTrust::TrustedLocal,
+            },
+            ..TraceToolHandler::new("external_tool")
+        }));
+        let runner = crate::TurnRunner {
+            provider,
+            stream: stream.clone(),
+            log: Arc::new(TraceTurnLog::default()),
+            registry,
+            approval: Some(approval.clone()),
+            observer: None,
+        };
+        let config = RunConfig {
+            max_steps: 5,
+            interactive_permissions: true,
+            ..Default::default()
+        };
+        for session_id in ["session-1", "session-1", "session-2"] {
+            let mut context = crate::TurnContext::minimal("mock/model");
+            context.session_id = session_id.into();
+            runner
+                .run(context, config.clone(), CancellationToken::new())
+                .await
+                .unwrap();
+        }
+
+        // The first approval covers the second parallel call and the next turn.
+        // A different session must make its own decision.
+        assert_eq!(*approval.created.lock().unwrap(), 2);
+        let events = stream.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "permission.ask")
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "tool.completed")
+                .count(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_permission_mode_allows_local_risk_but_still_asks_external() {
+        let local = run_fixture(
+            vec![
+                TraceChatProvider::tool_call("risky-id", "risky_tool"),
+                TraceChatProvider::text("auto done"),
+            ],
+            vec![TraceToolHandler {
+                high_risk: true,
+                ..TraceToolHandler::new("risky_tool")
+            }],
+            RunConfig {
+                max_steps: 5,
+                interactive_permissions: true,
+                permission_mode: "auto".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(local.events.iter().any(|event| {
+            event["type"] == "tool.completed" && event["payload"]["name"] == "risky_tool"
+        }));
+        assert!(!local
+            .events
+            .iter()
+            .any(|event| event["type"] == "permission.ask"));
+
+        let external = run_fixture(
+            vec![
+                TraceChatProvider::tool_call("external-id", "external_tool"),
+                TraceChatProvider::text("external done"),
+            ],
+            vec![TraceToolHandler {
+                classification: agent_core::ToolClassification {
+                    kind: agent_core::ToolKind::External,
+                    access: vec![agent_core::ToolAccess::NetworkRead],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                },
+                ..TraceToolHandler::new("external_tool")
+            }],
+            RunConfig {
+                max_steps: 5,
+                interactive_permissions: true,
+                permission_mode: "auto".into(),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(external.events.iter().any(|event| {
+            event["type"] == "permission.ask" && event["payload"]["reason"] == "external"
+        }));
+
+        let auto_approved = run_fixture(
+            vec![
+                TraceChatProvider::tool_call("auto-external-id", "external_tool"),
+                TraceChatProvider::text("auto approved"),
+            ],
+            vec![TraceToolHandler {
+                classification: agent_core::ToolClassification {
+                    kind: agent_core::ToolKind::External,
+                    access: vec![agent_core::ToolAccess::NetworkRead],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                },
+                ..TraceToolHandler::new("external_tool")
+            }],
+            RunConfig {
+                max_steps: 5,
+                interactive_permissions: true,
+                auto_approve: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(auto_approved.events.iter().any(|event| {
+            event["type"] == "tool.completed" && event["payload"]["name"] == "external_tool"
+        }));
+        assert!(!auto_approved
+            .events
+            .iter()
+            .any(|event| event["type"] == "permission.ask"));
+    }
+
+    #[tokio::test]
+    async fn discuss_permission_mode_denies_writes_without_asking() {
+        let trace = run_fixture(
+            vec![
+                TraceChatProvider::tool_call("write-id", "custom_write"),
+                TraceChatProvider::text("read only"),
+            ],
+            vec![TraceToolHandler {
+                classification: agent_core::ToolClassification {
+                    kind: agent_core::ToolKind::Write,
+                    access: vec![agent_core::ToolAccess::FilesystemWrite],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                },
+                ..TraceToolHandler::new("custom_write")
+            }],
+            RunConfig {
+                max_steps: 5,
+                interactive_permissions: true,
+                permission_mode: "discuss".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(trace.events.iter().any(|event| {
+            event["type"] == "tool.error" && event["payload"]["error"] == "permission denied"
+        }));
+        assert!(!trace
+            .events
+            .iter()
+            .any(|event| event["type"] == "permission.ask"));
+    }
+
     #[tokio::test]
     async fn max_steps_matches_go_fixture() {
         let trace = run_fixture(

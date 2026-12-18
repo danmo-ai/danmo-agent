@@ -1,11 +1,11 @@
-use agent_core::{AgentMessage, AgentTurnLogEntry};
+use agent_core::{AgentMessage, ModelHistoryEntry};
 use llm_types::{ContentPart, Message, ReasoningReplay, Role, ToolCall};
 
 pub fn history_to_messages(history: &[AgentMessage]) -> Vec<Message> {
     history.iter().map(message_from_history).collect()
 }
 
-pub fn turn_log_to_history(entries: &[AgentTurnLogEntry]) -> Vec<AgentMessage> {
+pub fn model_history_to_messages(entries: &[ModelHistoryEntry]) -> Vec<AgentMessage> {
     let values: Vec<serde_json::Value> = entries
         .iter()
         .map(|entry| serde_json::json!({"type": entry.kind, "data": entry.data}))
@@ -33,6 +33,18 @@ pub fn turn_log_to_history(entries: &[AgentTurnLogEntry]) -> Vec<AgentMessage> {
             "assistant" => messages.push(AgentMessage {
                 role: "assistant".into(),
                 content,
+                reasoning: data["reasoning_content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                reasoning_signature: data["reasoning_signature"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                redacted_reasoning: data["reasoning_redacted"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
                 tool_calls: data["tool_calls"]
                     .as_array()
                     .map(|calls| {
@@ -108,7 +120,7 @@ pub fn keep_complete_turn_pairs(messages: Vec<AgentMessage>) -> Vec<AgentMessage
                 .cloned()
                 .collect();
             if kept.is_empty() {
-                if !message.content.is_empty() {
+                if !message.content.is_empty() || !message.reasoning.is_empty() {
                     let mut copy = message;
                     copy.tool_calls.clear();
                     out.push(copy);

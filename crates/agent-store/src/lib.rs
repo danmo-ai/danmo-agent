@@ -5,7 +5,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use agent_core::{AgentEvent, AgentTurnLogEntry, RunRecord, RunResult};
+use agent_core::{
+    JournalEntry, ModelHistoryEntry, NewJournalEntry, RunRecord, RunResult, TimelineQuery,
+    JOURNAL_MODEL, JOURNAL_TIMELINE,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -19,6 +22,8 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid journal entry: {0}")]
+    InvalidJournalEntry(String),
 }
 
 pub struct SqliteRunStore {
@@ -56,35 +61,40 @@ impl SqliteRunStore {
                 updated_at INTEGER NOT NULL,
                 provider_snapshot_json TEXT
             );
-            CREATE TABLE IF NOT EXISTS agent_events (
-                run_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                type TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                PRIMARY KEY(run_id, seq),
-                FOREIGN KEY(run_id) REFERENCES runs(id)
-            );
             CREATE TABLE IF NOT EXISTS compaction_checkpoints (
                 session_id TEXT PRIMARY KEY,
                 run_id TEXT NOT NULL DEFAULT '',
                 data_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS outbox (
+            CREATE TABLE IF NOT EXISTS event_journal (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                run_seq INTEGER NOT NULL,
+                model_ordinal INTEGER,
+                type TEXT NOT NULL,
+                schema_version INTEGER NOT NULL,
+                flags INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(run_id, run_seq),
+                UNIQUE(run_id, model_ordinal),
+                FOREIGN KEY(run_id) REFERENCES runs(id)
+            );
+            CREATE INDEX IF NOT EXISTS event_journal_session_id
+                ON event_journal(session_id, id);
+            CREATE INDEX IF NOT EXISTS event_journal_run_model
+                ON event_journal(run_id, model_ordinal);
+            CREATE INDEX IF NOT EXISTS event_journal_session_kind
+                ON event_journal(session_id, type, id);
+            CREATE TABLE IF NOT EXISTS journal_outbox (
+                journal_id INTEGER PRIMARY KEY,
                 run_id TEXT NOT NULL,
                 event_seq INTEGER NOT NULL,
                 published_at INTEGER,
-                PRIMARY KEY(run_id, event_seq),
-                FOREIGN KEY(run_id, event_seq) REFERENCES agent_events(run_id, seq)
-            );
-            CREATE TABLE IF NOT EXISTS turn_log (
-                run_id TEXT NOT NULL,
-                ordinal INTEGER NOT NULL,
-                type TEXT NOT NULL,
-                data_json TEXT NOT NULL,
-                PRIMARY KEY(run_id, ordinal),
-                FOREIGN KEY(run_id) REFERENCES runs(id)
+                UNIQUE(run_id, event_seq),
+                FOREIGN KEY(journal_id) REFERENCES event_journal(id)
             );
             "#,
         )?;
@@ -111,6 +121,10 @@ impl SqliteRunStore {
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
+            [now_millis()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?1)",
             [now_millis()],
         )?;
         Ok(Self {
@@ -238,113 +252,231 @@ impl SqliteRunStore {
         Ok(())
     }
 
-    pub fn append_event(
+    pub fn append_ui_event(
         &self,
         run_id: &str,
         kind: &str,
         payload: &Value,
-    ) -> Result<AgentEvent, StoreError> {
+    ) -> Result<JournalEntry, StoreError> {
+        self.append_journal(run_id, kind, payload.clone(), false, true)
+    }
+
+    pub fn accept_run(
+        &self,
+        run: &RunRecord,
+        initial: Vec<NewJournalEntry>,
+    ) -> Result<RunRecord, StoreError> {
+        let request_json = serde_json::to_string(&run.request)?;
         let mut conn = self.conn.lock().expect("run store lock");
         let tx = conn.transaction()?;
-        let seq: u64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_events WHERE run_id = ?1",
-            [run_id],
-            |row| row.get(0),
-        )?;
-        let event = AgentEvent {
-            run_id: run_id.into(),
-            seq,
-            kind: kind.into(),
-            payload: payload.clone(),
-            created_at: now_millis(),
-        };
+        let existing = run_by_column(&tx, "command_id", &run.command_id)?;
+        if let Some(existing) = existing {
+            if serde_json::to_string(&existing.request)? != request_json {
+                return Err(StoreError::CommandConflict(run.command_id.clone()));
+            }
+            return Ok(existing);
+        }
         tx.execute(
-            "INSERT INTO agent_events(run_id, seq, type, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![event.run_id, event.seq, event.kind, serde_json::to_string(&event.payload)?, event.created_at],
+            "INSERT INTO runs(id,command_id,request_json,status,result_json,created_at,updated_at,provider_snapshot_json) VALUES (?1,?2,?3,?4,NULL,?5,?6,?7)",
+            params![run.id,run.command_id,request_json,run.status,run.created_at,run.updated_at,run.provider_snapshot.as_ref().map(serde_json::to_string).transpose()?],
         )?;
-        tx.execute(
-            "INSERT INTO outbox(run_id, event_seq) VALUES (?1, ?2)",
-            params![run_id, seq],
-        )?;
+        for entry in initial {
+            insert_journal_tx(&tx, run, entry)?;
+        }
         tx.commit()?;
-        Ok(event)
+        Ok(run.clone())
     }
-    pub fn events(&self, run_id: &str, after: u64) -> Result<Vec<AgentEvent>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
-        let mut statement = conn.prepare(
-            "SELECT run_id, seq, type, payload_json, created_at FROM agent_events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq",
-        )?;
-        let rows = statement.query_map(params![run_id, after], |row| {
-            let payload: String = row.get(3)?;
-            Ok(AgentEvent {
-                run_id: row.get(0)?,
-                seq: row.get(1)?,
-                kind: row.get(2)?,
-                payload: serde_json::from_str(&payload).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        3,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?,
-                created_at: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+
+    pub fn append_journal(
+        &self,
+        run_id: &str,
+        kind: &str,
+        payload: Value,
+        model: bool,
+        timeline: bool,
+    ) -> Result<JournalEntry, StoreError> {
+        self.append_journal_batch(
+            run_id,
+            vec![NewJournalEntry {
+                kind: kind.into(),
+                payload,
+                model,
+                timeline,
+            }],
+        )
+        .map(|entries| entries.into_iter().next().expect("one journal entry"))
     }
-    pub fn append_turn_log(
+
+    pub fn append_journal_batch(
+        &self,
+        run_id: &str,
+        entries: Vec<NewJournalEntry>,
+    ) -> Result<Vec<JournalEntry>, StoreError> {
+        let run = self.get(run_id)?;
+        let mut conn = self.conn.lock().expect("run store lock");
+        let tx = conn.transaction()?;
+        let committed = entries
+            .into_iter()
+            .map(|entry| insert_journal_tx(&tx, &run, entry))
+            .collect::<Result<Vec<_>, _>>()?;
+        tx.commit()?;
+        Ok(committed)
+    }
+
+    pub fn append_model(
         &self,
         run_id: &str,
         kind: &str,
         data: &Value,
-    ) -> Result<AgentTurnLogEntry, StoreError> {
-        let mut conn = self.conn.lock().expect("run store lock");
-        let tx = conn.transaction()?;
-        let ordinal: u64 = tx.query_row(
-            "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM turn_log WHERE run_id = ?1",
-            [run_id],
-            |row| row.get(0),
-        )?;
-        let entry = AgentTurnLogEntry {
-            run_id: run_id.into(),
-            ordinal,
-            kind: kind.into(),
-            data: data.clone(),
-        };
-        tx.execute(
-            "INSERT INTO turn_log(run_id, ordinal, type, data_json) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                entry.run_id,
-                entry.ordinal,
-                entry.kind,
-                serde_json::to_string(&entry.data)?
-            ],
-        )?;
-        tx.commit()?;
-        Ok(entry)
+    ) -> Result<ModelHistoryEntry, StoreError> {
+        self.append_model_entry(run_id, kind, data, false)
     }
-    pub fn turn_log(&self, run_id: &str) -> Result<Vec<AgentTurnLogEntry>, StoreError> {
+
+    pub fn append_visible_model(
+        &self,
+        run_id: &str,
+        kind: &str,
+        data: &Value,
+    ) -> Result<ModelHistoryEntry, StoreError> {
+        self.append_model_entry(run_id, kind, data, true)
+    }
+
+    fn append_model_entry(
+        &self,
+        run_id: &str,
+        kind: &str,
+        data: &Value,
+        timeline: bool,
+    ) -> Result<ModelHistoryEntry, StoreError> {
+        if !matches!(kind, "user" | "assistant" | "tool_call" | "tool_result") {
+            return Err(StoreError::InvalidJournalEntry(format!(
+                "invalid model entry type: {kind}"
+            )));
+        }
+        let entry = self.append_journal(run_id, kind, data.clone(), true, timeline)?;
+        Ok(ModelHistoryEntry {
+            run_id: entry.run_id,
+            ordinal: entry.model_ordinal.unwrap_or_default(),
+            kind: entry.kind,
+            data: entry.payload,
+        })
+    }
+
+    pub fn journal(&self, run_id: &str, after: u64) -> Result<Vec<JournalEntry>, StoreError> {
         let conn = self.conn.lock().expect("run store lock");
         let mut statement = conn.prepare(
-            "SELECT run_id, ordinal, type, data_json FROM turn_log WHERE run_id = ?1 ORDER BY ordinal",
+            "SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE run_id = ?1 AND run_seq > ?2 AND flags & ?3 != 0 ORDER BY run_seq",
         )?;
-        let rows = statement.query_map([run_id], |row| {
+        let rows = statement.query_map(
+            params![run_id, after, JOURNAL_TIMELINE],
+            journal_entry_from_row,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn journal_entry(&self, id: u64) -> Result<Option<JournalEntry>, StoreError> {
+        let conn = self.conn.lock().expect("run store lock");
+        conn.query_row(
+            "SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE id=?1",
+            [id],
+            journal_entry_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn model_history(&self, run_id: &str) -> Result<Vec<ModelHistoryEntry>, StoreError> {
+        let conn = self.conn.lock().expect("run store lock");
+        let mut statement = conn.prepare(
+            "SELECT run_id,model_ordinal,type,payload_json FROM event_journal WHERE run_id = ?1 AND flags & ?2 != 0 AND type IN ('user','assistant','tool_call','tool_result') ORDER BY model_ordinal",
+        )?;
+        let rows = statement.query_map(params![run_id, JOURNAL_MODEL], |row| {
             let data: String = row.get(3)?;
-            Ok(AgentTurnLogEntry {
+            let mut data: Value = serde_json::from_str(&data).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            if let Some(object) = data.as_object_mut() {
+                object.remove("presentation");
+            }
+            Ok(ModelHistoryEntry {
                 run_id: row.get(0)?,
                 ordinal: row.get(1)?,
                 kind: row.get(2)?,
-                data: serde_json::from_str(&data).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        3,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?,
+                data,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
+
+    pub fn timeline_entries(&self, query: &TimelineQuery) -> Result<Vec<JournalEntry>, StoreError> {
+        let limit = query.limit.clamp(1, 500);
+        let conn = self.conn.lock().expect("run store lock");
+        let run_filter = query.run_id.as_deref().unwrap_or_default();
+        let (sql, ascending) = if query.before.is_some() {
+            ("SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE session_id=?1 AND flags & ?2 != 0 AND (?3='' OR run_id=?3) AND id<?4 ORDER BY id DESC LIMIT ?5", false)
+        } else if query.after.is_some() {
+            ("SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE session_id=?1 AND flags & ?2 != 0 AND (?3='' OR run_id=?3) AND id>?4 ORDER BY id ASC LIMIT ?5", true)
+        } else {
+            ("SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE session_id=?1 AND flags & ?2 != 0 AND (?3='' OR run_id=?3) ORDER BY id DESC LIMIT ?4", false)
+        };
+        let fetch_limit = limit + 1;
+        let mut entries = if query.before.is_some() || query.after.is_some() {
+            let boundary = query.before.or(query.after).unwrap_or_default();
+            let mut statement = conn.prepare(sql)?;
+            let rows = statement.query_map(
+                params![
+                    query.session_id,
+                    JOURNAL_TIMELINE,
+                    run_filter,
+                    boundary,
+                    fetch_limit
+                ],
+                journal_entry_from_row,
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut statement = conn.prepare(sql)?;
+            let rows = statement.query_map(
+                params![query.session_id, JOURNAL_TIMELINE, run_filter, fetch_limit],
+                journal_entry_from_row,
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if !ascending {
+            entries.reverse();
+        }
+        if entries.len() > limit {
+            if ascending {
+                entries.truncate(limit);
+            } else {
+                entries = entries.split_off(entries.len() - limit);
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn journal_by_kind(&self, kind: &str) -> Result<Vec<JournalEntry>, StoreError> {
+        let conn = self.conn.lock().expect("run store lock");
+        let mut statement = conn.prepare(
+            "SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE type=?1 AND flags & ?2 != 0 ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![kind, JOURNAL_TIMELINE], journal_entry_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn session_journal_high_water(&self, session_id: &str) -> Result<u64, StoreError> {
+        let conn = self.conn.lock().expect("run store lock");
+        Ok(conn.query_row(
+            "SELECT COALESCE(MAX(id),0) FROM event_journal WHERE session_id=?1 AND flags & ?2 != 0",
+            params![session_id, JOURNAL_TIMELINE],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn save_checkpoint(
         &self,
         run_id: &str,
@@ -378,6 +510,23 @@ impl SqliteRunStore {
             )
             .optional()?)
     }
+    pub fn delete_session(&self, session_id: &str) -> Result<(), StoreError> {
+        let runs = self.runs_in_session(session_id)?;
+        let mut conn = self.conn.lock().expect("run store lock");
+        let tx = conn.transaction()?;
+        for run in runs {
+            tx.execute("DELETE FROM journal_outbox WHERE run_id=?1", [&run.id])?;
+            tx.execute("DELETE FROM event_journal WHERE run_id=?1", [&run.id])?;
+            tx.execute("DELETE FROM runs WHERE id=?1", [&run.id])?;
+        }
+        tx.execute(
+            "DELETE FROM compaction_checkpoints WHERE session_id=?1",
+            [session_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_checkpoint(&self, session_id: &str) -> Result<(), StoreError> {
         self.conn.lock().expect("run store lock").execute(
             "DELETE FROM compaction_checkpoints WHERE session_id = ?1",
@@ -388,14 +537,14 @@ impl SqliteRunStore {
     pub fn acknowledge_outbox(&self, run_id: &str, event_seq: u64) -> Result<bool, StoreError> {
         let conn = self.conn.lock().expect("run store lock");
         let changed = conn.execute(
-            "UPDATE outbox SET published_at = ?3 WHERE run_id = ?1 AND event_seq = ?2 AND published_at IS NULL",
+            "UPDATE journal_outbox SET published_at = ?3 WHERE run_id = ?1 AND event_seq = ?2 AND published_at IS NULL",
             params![run_id, event_seq, now_millis()],
         )?;
         if changed > 0 {
             return Ok(true);
         }
         let exists = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE run_id = ?1 AND event_seq = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM journal_outbox WHERE run_id = ?1 AND event_seq = ?2)",
             params![run_id, event_seq],
             |row| row.get(0),
         )?;
@@ -405,33 +554,18 @@ impl SqliteRunStore {
             Err(StoreError::NotFound(format!("outbox {run_id}/{event_seq}")))
         }
     }
-    pub fn outbox_events(&self, limit: usize) -> Result<Vec<AgentEvent>, StoreError> {
+    pub fn outbox_entries(&self, limit: usize) -> Result<Vec<JournalEntry>, StoreError> {
         let conn = self.conn.lock().expect("run store lock");
         let mut statement = conn.prepare(
-            "SELECT e.run_id, e.seq, e.type, e.payload_json, e.created_at FROM outbox o JOIN agent_events e ON e.run_id = o.run_id AND e.seq = o.event_seq WHERE o.published_at IS NULL ORDER BY e.run_id, e.seq LIMIT ?1",
+            "SELECT e.id,e.session_id,e.run_id,e.run_seq,e.model_ordinal,e.type,e.schema_version,e.flags,e.payload_json,e.created_at FROM journal_outbox o JOIN event_journal e ON e.id=o.journal_id WHERE o.published_at IS NULL ORDER BY e.run_id,e.run_seq LIMIT ?1",
         )?;
-        let rows = statement.query_map([limit], |row| {
-            let payload: String = row.get(3)?;
-            Ok(AgentEvent {
-                run_id: row.get(0)?,
-                seq: row.get(1)?,
-                kind: row.get(2)?,
-                payload: serde_json::from_str(&payload).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        3,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?,
-                created_at: row.get(4)?,
-            })
-        })?;
+        let rows = statement.query_map([limit], journal_entry_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
     pub fn pending_outbox(&self) -> Result<Vec<(String, u64)>, StoreError> {
         let conn = self.conn.lock().expect("run store lock");
         let mut statement = conn.prepare(
-            "SELECT run_id, event_seq FROM outbox WHERE published_at IS NULL ORDER BY run_id, event_seq",
+            "SELECT run_id,event_seq FROM journal_outbox WHERE published_at IS NULL ORDER BY run_id,event_seq",
         )?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -483,7 +617,7 @@ impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
     }
     fn update_approval_status(&self, _id: &str, _status: &str) {}
     fn turn_log_goal(&self, turn_id: &str) -> Option<String> {
-        let entries = self.turn_log(turn_id).ok()?;
+        let entries = self.model_history(turn_id).ok()?;
         for entry in entries {
             if entry.kind != "user" {
                 continue;
@@ -496,7 +630,7 @@ impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
         None
     }
     fn entries(&self, turn_id: &str) -> Vec<Value> {
-        self.turn_log(turn_id)
+        self.model_history(turn_id)
             .unwrap_or_else(|error| {
                 eprintln!("load run turn log for recovery: {error}");
                 vec![]
@@ -505,8 +639,45 @@ impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
             .map(|entry| serde_json::json!({"type":entry.kind,"data":entry.data}))
             .collect()
     }
-    fn append(&self, turn_id: &str, kind: &str, data: Value) {
-        if let Err(error) = self.append_turn_log(turn_id, kind, &data) {
+    fn append(&self, turn_id: &str, kind: &str, mut data: Value) {
+        if kind == "tool_result" {
+            let error = data["output"].as_str().unwrap_or("process restarted");
+            data["presentation"] = serde_json::json!({
+                "status":"error",
+                "error":error,
+            });
+            let call_id = data["call_id"].as_str().unwrap_or_default().to_owned();
+            if let Ok(entries) = self.journal(turn_id, 0) {
+                if let Some(input) = entries.iter().rev().find_map(|entry| {
+                    if entry.kind == "tool.running" && entry.payload["callId"] == call_id {
+                        entry.payload.get("input").cloned()
+                    } else {
+                        None
+                    }
+                }) {
+                    data["presentation"]["input"] = input;
+                }
+            }
+            if data["presentation"].get("input").is_none() {
+                if let Ok(entries) = self.model_history(turn_id) {
+                    if let Some(arguments) = entries.iter().rev().find_map(|entry| {
+                        entry.data["tool_calls"]
+                            .as_array()?
+                            .iter()
+                            .find_map(|call| {
+                                if call["id"] == call_id {
+                                    call.get("arguments").cloned()
+                                } else {
+                                    None
+                                }
+                            })
+                    }) {
+                        data["presentation"]["input"] = arguments;
+                    }
+                }
+            }
+        }
+        if let Err(error) = self.append_visible_model(turn_id, kind, &data) {
             eprintln!("append recovery turn log: {error}");
         }
     }
@@ -553,6 +724,83 @@ impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
             .unwrap_or_else(|| turn_id.to_string())
     }
 }
+fn insert_journal_tx(
+    tx: &rusqlite::Transaction<'_>,
+    run: &RunRecord,
+    entry: NewJournalEntry,
+) -> Result<JournalEntry, StoreError> {
+    let run_seq: u64 = tx.query_row(
+        "SELECT COALESCE(MAX(run_seq),0)+1 FROM event_journal WHERE run_id=?1",
+        [&run.id],
+        |row| row.get(0),
+    )?;
+    let model_ordinal = if entry.model {
+        Some(tx.query_row(
+            "SELECT COALESCE(MAX(model_ordinal),0)+1 FROM event_journal WHERE run_id=?1",
+            [&run.id],
+            |row| row.get::<_, u64>(0),
+        )?)
+    } else {
+        None
+    };
+    let mut flags = 0;
+    if entry.model {
+        flags |= JOURNAL_MODEL;
+    }
+    if entry.timeline {
+        flags |= JOURNAL_TIMELINE;
+    }
+    let created_at = now_micros();
+    let id = tx.query_row(
+        "INSERT INTO event_journal(session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at) VALUES (?1,?2,?3,?4,?5,1,?6,?7,?8) RETURNING id",
+        params![
+            run.request.external_session_id,
+            run.id,
+            run_seq,
+            model_ordinal,
+            entry.kind,
+            flags,
+            serde_json::to_string(&entry.payload)?,
+            created_at
+        ],
+        |row| row.get::<_, u64>(0),
+    )?;
+    if entry.timeline {
+        tx.execute(
+            "INSERT INTO journal_outbox(journal_id,run_id,event_seq) VALUES (?1,?2,?3)",
+            params![id, run.id, run_seq],
+        )?;
+    }
+    Ok(JournalEntry {
+        id,
+        session_id: run.request.external_session_id.clone(),
+        run_id: run.id.clone(),
+        run_seq,
+        model_ordinal,
+        kind: entry.kind,
+        schema_version: 1,
+        flags,
+        payload: entry.payload,
+        created_at,
+    })
+}
+
+fn journal_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntry> {
+    let payload: String = row.get(8)?;
+    Ok(JournalEntry {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        run_id: row.get(2)?,
+        run_seq: row.get(3)?,
+        model_ordinal: row.get(4)?,
+        kind: row.get(5)?,
+        schema_version: row.get(6)?,
+        flags: row.get(7)?,
+        payload: parse_json_column(8, &payload)?,
+        created_at: row.get(9)?,
+    })
+}
+
 fn run_by_column(
     conn: &Connection,
     column: &str,
@@ -593,6 +841,13 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
             Box::new(error),
         )
     })
+}
+
+fn now_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
 }
 
 pub fn now_millis() -> u64 {
@@ -665,7 +920,7 @@ mod tests {
             let store = SqliteRunStore::open(&path).unwrap();
             store.create_run(&run("command-1")).unwrap();
             store
-                .append_event("run-1", "report", &json!({"status":"done"}))
+                .append_ui_event("run-1", "report", &json!({"status":"done"}))
                 .unwrap();
             store
                 .finish(&RunResult {
@@ -680,8 +935,8 @@ mod tests {
         }
         let store = SqliteRunStore::open(&path).unwrap();
         assert_eq!(store.get("run-1").unwrap().result.unwrap().summary, "done");
-        assert_eq!(store.events("run-1", 0).unwrap().len(), 1);
-        assert_eq!(store.events("run-1", 1).unwrap().len(), 0);
+        assert_eq!(store.journal("run-1", 0).unwrap().len(), 1);
+        assert_eq!(store.journal("run-1", 1).unwrap().len(), 0);
     }
     #[test]
     fn checkpoint_and_outbox_acknowledgement_survive_reopen() {
@@ -703,9 +958,13 @@ mod tests {
             let store = SqliteRunStore::open(&path).unwrap();
             store.create_run(&run("command-1")).unwrap();
             store.save_checkpoint("run-1", &checkpoint).unwrap();
-            store.append_event("run-1", "one", &json!({"n":1})).unwrap();
-            store.append_event("run-1", "two", &json!({"n":2})).unwrap();
-            let batch = store.outbox_events(10).unwrap();
+            store
+                .append_ui_event("run-1", "one", &json!({"n":1}))
+                .unwrap();
+            store
+                .append_ui_event("run-1", "two", &json!({"n":2}))
+                .unwrap();
+            let batch = store.outbox_entries(10).unwrap();
             assert_eq!(batch.len(), 2);
             assert!(store.acknowledge_outbox("run-1", 1).unwrap());
             assert!(!store.acknowledge_outbox("run-1", 1).unwrap());
@@ -716,7 +975,7 @@ mod tests {
         assert!(!store
             .checkpoint("missing")
             .is_ok_and(|value| value.is_some()));
-        let pending = store.outbox_events(10).unwrap();
+        let pending = store.outbox_entries(10).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].kind, "two");
         assert!(store.acknowledge_outbox("run-1", 2).unwrap());
@@ -758,12 +1017,12 @@ mod tests {
         ));
         store.mark_running("run-1").unwrap();
         let event = store
-            .append_event("run-1", "step.started", &json!({"step":1}))
+            .append_ui_event("run-1", "step.started", &json!({"step":1}))
             .unwrap();
-        assert_eq!(event.seq, 1);
+        assert_eq!(event.run_seq, 1);
         assert_eq!(store.pending_outbox().unwrap(), vec![("run-1".into(), 1)]);
         store
-            .append_turn_log("run-1", "user", &json!({"content":"goal"}))
+            .append_model("run-1", "user", &json!({"content":"goal"}))
             .unwrap();
         let result = RunResult {
             run_id: "run-1".into(),
@@ -776,6 +1035,6 @@ mod tests {
         store.finish(&result).unwrap();
         assert_eq!(store.get("run-1").unwrap().result, Some(result));
         assert!(store.running().unwrap().is_empty());
-        assert_eq!(store.turn_log("run-1").unwrap().len(), 1);
+        assert_eq!(store.model_history("run-1").unwrap().len(), 1);
     }
 }

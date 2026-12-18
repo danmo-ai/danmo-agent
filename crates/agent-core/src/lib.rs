@@ -5,11 +5,13 @@
 
 mod context;
 mod history;
+mod journal;
 mod run;
 mod skill;
 mod tool_policy;
 pub use context::*;
 pub use history::*;
+pub use journal::*;
 pub use run::*;
 pub use skill::*;
 pub use tool_policy::*;

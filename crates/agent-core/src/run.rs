@@ -1,4 +1,4 @@
-use crate::{AgentAttachment, AgentMessage};
+use crate::AgentAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -43,6 +43,8 @@ pub struct SubmitRun {
     pub command_id: String,
     pub external_session_id: String,
     pub external_turn_id: String,
+    #[serde(default)]
+    pub parent_run_id: String,
     pub agent_id: String,
     pub agent_mode: String,
     pub provider_id: String,
@@ -52,7 +54,6 @@ pub struct SubmitRun {
     pub skill_grants: Vec<String>,
     pub plan_mode: bool,
     pub goal: String,
-    pub history: Vec<AgentMessage>,
     pub attachments: Vec<AgentAttachment>,
     pub system_prompt: String,
     #[serde(default)]
@@ -98,16 +99,6 @@ pub struct RunRecord {
     pub updated_at: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentEvent {
-    pub run_id: String,
-    pub seq: u64,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub payload: Value,
-    pub created_at: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentToolResultRecall {
     pub turn_id: String,
@@ -118,7 +109,7 @@ pub struct AgentToolResultRecall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentTurnLogEntry {
+pub struct ModelHistoryEntry {
     pub run_id: String,
     pub ordinal: u64,
     #[serde(rename = "type")]

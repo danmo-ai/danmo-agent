@@ -49,6 +49,59 @@ pub struct ModelGenerationParams {
     pub stop: Option<Vec<String>>,
 }
 
+/// Explicit approvals remembered for the lifetime of an embedded agent.
+///
+/// Clones share the same store so separate turns in one product session see
+/// the same grants. This is intentionally in-memory: a restart starts a new
+/// authorization session instead of resurrecting stale approvals.
+#[derive(Debug, Clone, Default)]
+pub struct SessionGrants {
+    by_session: Arc<std::sync::Mutex<BTreeMap<String, BTreeSet<String>>>>,
+}
+
+impl SessionGrants {
+    fn contains(&self, session_id: &str, key: &str) -> bool {
+        self.by_session
+            .lock()
+            .expect("session grants lock")
+            .get(session_id)
+            .is_some_and(|grants| grants.contains(key))
+    }
+
+    fn grant(&self, session_id: &str, key: String) {
+        self.by_session
+            .lock()
+            .expect("session grants lock")
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(key);
+    }
+}
+
+/// Stable identity of an approval that may be reused within one session.
+/// Dangerous commands, unsandboxed execution and deny decisions must always
+/// be evaluated again and therefore never receive a reusable key.
+pub fn session_grant_key(reason: &str, domain: &str, tool_name: &str) -> Option<String> {
+    match reason {
+        "network" => Some("network".into()),
+        "network_domain" if !domain.is_empty() => Some(format!("domain:{domain}")),
+        "dangerous_command" | "unsandboxed" | "rule_deny" | "mode_deny" => None,
+        _ if !tool_name.is_empty() => Some(format!("tool:{tool_name}")),
+        _ => None,
+    }
+}
+
+fn permission_mode_denies(
+    tool_name: &str,
+    classification: &agent_core::ToolClassification,
+    risk_high: bool,
+) -> bool {
+    risk_high
+        || tool_name.starts_with("mcp_")
+        || classification.kind == agent_core::ToolKind::Write
+        || classification.requires_approval()
+}
+
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     pub doom_loop_threshold: usize,
@@ -57,6 +110,9 @@ pub struct RunConfig {
     pub max_tool_output_chars: usize,
     pub auto_approve: bool,
     pub interactive_permissions: bool,
+    /// Go-compatible permission preset: discuss, plan, interactive or auto.
+    pub permission_mode: String,
+    pub session_grants: SessionGrants,
     pub compaction_enabled: bool,
     pub compaction_trigger_ratio: f64,
     pub compaction_low_water_ratio: f64,
@@ -76,6 +132,8 @@ impl Default for RunConfig {
             max_tool_output_chars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
             auto_approve: false,
             interactive_permissions: false,
+            permission_mode: "interactive".into(),
+            session_grants: SessionGrants::default(),
             compaction_enabled: false,
             compaction_trigger_ratio: 0.85,
             compaction_low_water_ratio: 0.5,
@@ -264,9 +322,21 @@ pub trait EventSink: Send + Sync {
     fn events_since(&self, _session_id: &str) -> Vec<Value> {
         Vec::new()
     }
+    /// Interaction adapters may persist a pending presentation without making
+    /// the generic trace stream aware of host-only interaction cards.
+    fn interaction_pending(&self, _session_id: &str, _turn_id: &str, _payload: Value) {}
+    fn resume_user(&self, session_id: &str, turn_id: &str, payload: Value) {
+        self.publish(session_id, turn_id, "user.message", payload);
+    }
 }
 pub trait TurnLog: Send + Sync {
+    /// Appends a model-only fact. Internal prompts and retries use this path.
     fn append(&self, typ: &str, data: Value);
+    /// Appends a model fact that is also the canonical source for its UI projection.
+    /// The default keeps non-persistent trace sinks behaviorally unchanged.
+    fn append_visible(&self, typ: &str, data: Value, _presentation: Option<Value>) {
+        self.append(typ, data);
+    }
 }
 pub trait ToolResultObserver: Send + Sync {
     fn observe(
@@ -444,9 +514,15 @@ impl TurnRunner {
                     "agent.message",
                     json!({"text":response.content}),
                 );
-                context.messages.push(Message::assistant(&response.content));
+                let mut assistant = Message::new(Role::Assistant, text_parts(&response.content));
+                assistant.reasoning = Some(ReasoningReplay {
+                    text: nonempty(&response.reasoning),
+                    signature: response.reasoning_signature.clone(),
+                    redacted: response.redacted_reasoning.clone(),
+                });
+                context.messages.push(assistant.clone());
                 self.log
-                    .append("assistant", json!({"content":response.content}));
+                    .append_visible("assistant", assistant_log(&assistant), None);
                 self.stream.publish(
                     &context.session_id,
                     &context.turn_id,
@@ -502,7 +578,8 @@ impl TurnRunner {
                 redacted: response.redacted_reasoning.clone(),
             });
             context.messages.push(assistant.clone());
-            self.log.append("assistant", assistant_log(&assistant));
+            self.log
+                .append_visible("assistant", assistant_log(&assistant), None);
             let (results, doom_summary) = self
                 .run_tool_batch(
                     &context,
@@ -580,7 +657,8 @@ impl TurnRunner {
             let content = message.text_content();
             let attachments = user_message_attachments(&message);
             messages.push(message);
-            self.log.append("user", json!({"content":content}));
+            self.log
+                .append_visible("user", json!({"content":content}), None);
             let mut payload = json!({"content":content});
             if !attachments.is_empty() {
                 payload["attachments"] = Value::Array(attachments);
@@ -644,6 +722,15 @@ impl TurnRunner {
                     slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
                     continue;
                 }
+                if matches!(config.permission_mode.as_str(), "discuss" | "plan")
+                    && permission_mode_denies(&call.name, &classification, handler.risk_high())
+                {
+                    slot.content = "permission denied".into();
+                    slot.err_label = "permission denied".into();
+                    slot.done = true;
+                    slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                    continue;
+                }
                 let approval_policy =
                     handler.approval_requirement(&call.arguments, &context.tool_context);
                 let policy_auto_allows = approval_policy
@@ -656,58 +743,64 @@ impl TurnRunner {
                         || handler.risk_high()
                         || classification.requires_approval()
                 };
-                let mut approved_scope = String::new();
-                let mut approved_via_gate = false;
-                let non_auto_reason = approval_policy.as_ref().is_some_and(|request| {
-                    matches!(
-                        request.reason.as_str(),
-                        "dangerous_command" | "unsandboxed" | "desktop_control" | "desktop_sandbox"
-                    )
-                });
-                let mut skipped_approval =
-                    (!config.interactive_permissions || config.auto_approve) && !non_auto_reason;
+                let default_reason = if classification.kind == agent_core::ToolKind::External
+                    || call.name.starts_with("mcp_")
+                {
+                    "external".to_string()
+                } else if handler.risk_high() {
+                    "high_risk".to_string()
+                } else {
+                    format!("tool_kind:{}", classification.kind.as_str())
+                };
+                let (reason, domain, description) = match &approval_policy {
+                    Some(request) => {
+                        let description =
+                            if request.reason == "network_domain" && !request.domain.is_empty() {
+                                format!("allow domain {} — {}", request.domain, slot.describe)
+                            } else if request.reason == "network" {
+                                format!(
+                                    "full outbound network (deny mode escape) — {}",
+                                    slot.describe
+                                )
+                            } else {
+                                slot.describe.clone()
+                            };
+                        (request.reason.clone(), request.domain.clone(), description)
+                    }
+                    None => (default_reason, String::new(), slot.describe.clone()),
+                };
+                let grant_key = session_grant_key(&reason, &domain, &call.name);
+                let session_approved = grant_key
+                    .as_ref()
+                    .is_some_and(|key| config.session_grants.contains(&context.session_id, key));
+                let mut approved_scope = if session_approved {
+                    "session".into()
+                } else {
+                    String::new()
+                };
+                let mut approved_via_gate = session_approved;
+                let non_auto_reason = matches!(
+                    reason.as_str(),
+                    "dangerous_command" | "unsandboxed" | "desktop_control" | "desktop_sandbox"
+                );
+                // Permission mode=auto allows ordinary in-sandbox risk, but
+                // external/network and explicit always-ask reasons still wait.
+                let mode_auto_allows = config.permission_mode == "auto"
+                    && !non_auto_reason
+                    && !matches!(reason.as_str(), "external" | "network" | "network_domain");
+                let skipped_approval = ((!config.interactive_permissions || config.auto_approve)
+                    && !non_auto_reason)
+                    || mode_auto_allows;
                 if config.interactive_permissions
-                    && (!config.auto_approve || non_auto_reason)
+                    && !skipped_approval
                     && approval_required
+                    && !approved_via_gate
                 {
                     if let Some(approval) = &self.approval {
-                        let default_reason = if classification.kind
-                            == agent_core::ToolKind::External
-                            || call.name.starts_with("mcp_")
-                        {
-                            "external".to_string()
-                        } else if handler.risk_high() {
-                            "high_risk".to_string()
-                        } else {
-                            format!("tool_kind:{}", classification.kind.as_str())
-                        };
-                        let (reason, domain, description) = match &approval_policy {
-                            Some(request) => {
-                                let description = if request.reason == "network_domain"
-                                    && !request.domain.is_empty()
-                                {
-                                    format!("allow domain {} — {}", request.domain, slot.describe)
-                                } else if request.reason == "network" {
-                                    format!(
-                                        "full outbound network (deny mode escape) — {}",
-                                        slot.describe
-                                    )
-                                } else {
-                                    slot.describe.clone()
-                                };
-                                (request.reason.clone(), request.domain.clone(), description)
-                            }
-                            None => (default_reason, String::new(), slot.describe.clone()),
-                        };
-                        let scope_options = if matches!(
-                            reason.as_str(),
-                            "dangerous_command" | "unsandboxed" | "rule_deny" | "mode_deny"
-                        ) || (reason == "network_domain"
-                            && domain.is_empty())
-                        {
-                            vec!["once"]
-                        } else {
+                        let scope_options = if grant_key.is_some() {
                             vec!["once", "session"]
+                        } else {
+                            vec!["once"]
                         };
                         let id = match approval.create_approval(&call.name, &description).await {
                             Ok(id) => id,
@@ -755,6 +848,11 @@ impl TurnRunner {
                                 } else {
                                     outcome.scope
                                 };
+                                if approved_scope == "session" {
+                                    if let Some(key) = grant_key {
+                                        config.session_grants.grant(&context.session_id, key);
+                                    }
+                                }
                             }
                             Ok(_) => {
                                 slot.content = "User rejected this tool call. Do not retry the same command; choose a safer alternative or ask the user.".into();
@@ -796,13 +894,13 @@ impl TurnRunner {
                         slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
                         continue;
                     }
-                } else if approval_required
+                } else if !approved_via_gate
+                    && approval_required
                     && (skipped_approval || (!config.interactive_permissions && non_auto_reason))
                 {
                     approved_via_gate = true;
                     approved_scope = "once".into();
                 }
-                let _ = &mut skipped_approval;
                 if approved_via_gate {
                     if let Some(request) = &approval_policy {
                         if request.reason == "network" {
@@ -827,7 +925,12 @@ impl TurnRunner {
         }
 
         for slot in &slots {
-            let execute = { slot.lock().await.exec && slot.lock().await.call.name == "ask_user" };
+            let execute = {
+                slot.lock().await.exec
+                    && slot.lock().await.handler.as_ref().is_some_and(|handler| {
+                        handler.classification().kind == agent_core::ToolKind::Interaction
+                    })
+            };
             if execute {
                 self.publish_tool_start(context, slot).await;
                 if let Err(error) = self
@@ -841,7 +944,12 @@ impl TurnRunner {
             }
         }
         for slot in &slots {
-            let execute = { slot.lock().await.exec && slot.lock().await.call.name != "ask_user" };
+            let execute = {
+                slot.lock().await.exec
+                    && slot.lock().await.handler.as_ref().is_none_or(|handler| {
+                        handler.classification().kind != agent_core::ToolKind::Interaction
+                    })
+            };
             if execute {
                 self.publish_tool_start(context, slot).await;
             }
@@ -850,7 +958,14 @@ impl TurnRunner {
             .iter()
             .filter(|slot| {
                 slot.try_lock().expect("tool slot lock").exec
-                    && slot.try_lock().expect("tool slot lock").call.name != "ask_user"
+                    && slot
+                        .try_lock()
+                        .expect("tool slot lock")
+                        .handler
+                        .as_ref()
+                        .is_none_or(|handler| {
+                            handler.classification().kind != agent_core::ToolKind::Interaction
+                        })
             })
             .map(|slot| self.execute_tool_slot(context, config, slot, cancellation.clone()))
             .collect();
@@ -907,7 +1022,9 @@ impl TurnRunner {
         };
         match result {
             Ok(mut result) => {
-                if slot.call.name != "ask_user" {
+                if slot.handler.as_ref().is_none_or(|handler| {
+                    handler.classification().kind != agent_core::ToolKind::Interaction
+                }) {
                     result.content =
                         limit_tool_output(&result.content, config.max_tool_output_chars);
                 }
@@ -953,6 +1070,27 @@ impl TurnRunner {
             }
             self.stream
                 .publish(&context.session_id, &context.turn_id, typ, payload);
+        }
+        if slot.handler.as_ref().is_some_and(|handler| {
+            handler.classification().kind == agent_core::ToolKind::Interaction
+        }) {
+            let input = &slot.call.arguments;
+            let mut payload = json!({
+                "askId":slot.call.id,
+                "callId":slot.call.id,
+                "question":input.get("question").cloned().unwrap_or_else(|| json!("")),
+            });
+            if let Some(options) = input.get("options") {
+                payload["options"] = options.clone();
+            }
+            if let Some(default_option) = input.get("defaultOption") {
+                payload["defaultOption"] = default_option.clone();
+            }
+            if let Some(fields) = input.get("form_fields") {
+                payload["formFields"] = fields.clone();
+            }
+            self.stream
+                .interaction_pending(&context.session_id, &context.turn_id, payload);
         }
     }
 
@@ -1025,7 +1163,15 @@ impl TurnRunner {
             );
             message.name = Some(slot.call.name.clone());
             let data = json!({"call_id":slot.call.id,"name":slot.call.name,"output":slot.content});
-            self.log.append("tool_result", data);
+            let presentation = if !slot.err_label.is_empty() {
+                json!({"description":slot.describe,"status":"error","error":slot.err_label})
+            } else if slot.exec && !slot.doom {
+                json!({"description":slot.describe,"status":"completed"})
+            } else {
+                json!({"description":slot.describe,"status":"error","error":truncate(&slot.content, 200)})
+            };
+            self.log
+                .append_visible("tool_result", data, Some(presentation));
             messages.push(message);
         }
         messages
@@ -1065,9 +1211,10 @@ impl TurnRunner {
             }));
             let mut message = Message::tool(&call.id, "cancelled");
             message.name = Some(call.name.clone());
-            self.log.append(
+            self.log.append_visible(
                 "tool_result",
                 json!({"call_id":call.id,"name":call.name,"output":"cancelled"}),
+                Some(json!({"description":describe,"status":"error","error":"cancelled"})),
             );
             messages.push(message);
         }
@@ -1223,6 +1370,25 @@ fn assistant_log(message: &Message) -> Value {
     let mut data = json!({});
     if !message.text_content().is_empty() {
         data["content"] = json!(message.text_content());
+    }
+    if let Some(reasoning) = &message.reasoning {
+        if let Some(text) = reasoning.text.as_ref().filter(|text| !text.is_empty()) {
+            data["reasoning_content"] = json!(text);
+        }
+        if let Some(signature) = reasoning
+            .signature
+            .as_ref()
+            .filter(|value| !value.is_empty())
+        {
+            data["reasoning_signature"] = json!(signature);
+        }
+        if let Some(redacted) = reasoning
+            .redacted
+            .as_ref()
+            .filter(|value| !value.is_empty())
+        {
+            data["reasoning_redacted"] = json!(redacted);
+        }
     }
     if !message.tool_calls.is_empty() {
         data["tool_calls"] = Value::Array(

@@ -1,10 +1,12 @@
 # danmo-agent
 
-最终定位是**内嵌到应用中的 Agent Loop crate**：宿主通过 `submit / subscribe / wait_result / cancel / resume` 提交任务并接收交付，不逐步驱动 Step。Rust 同进程产品工具使用本地 `Arc<dyn ToolHandler>`；agentd/gRPC 仅用于 Go 过渡和可选远程部署。
+最终定位是**内嵌到应用中的 Agent Loop crate**：宿主通过 `submit / subscribe_journal / timeline / wait_result / cancel / resume` 提交任务并接收交付，不逐步驱动 Step。Rust 同进程产品工具使用本地 `Arc<dyn ToolHandler>`；agentd/gRPC 仅用于 Go 过渡和可选远程部署。
 
 独立 Rust Agent 运行时。当前首先提供 `agentd` 模型服务，复用已并入本仓库的 `crates/llm-client`，不重复实现 Protocol/Dialect。`llm-client` 保持独立 crate（包名仍为 `llm-client`），外部项目可直接依赖 `crates/llm-client` 调用 LLM Client，无需依赖 Agent 其他 crate。
 
 ## 当前边界
+
+事件与界面边界见 [docs/embed-sdk-boundary.md](docs/embed-sdk-boundary.md)：Journal 单源，ModelHistory 与 Timeline 分投影，旧事件接口不兼容。
 
 ```text
 agent-core / agent-runtime / agent / agent-tool-registry / agent-mcp

@@ -148,7 +148,7 @@ impl EmbeddedAgent {
             retain_skip_messages: request.retain_skip_messages,
         };
         self.inner.store.save_checkpoint(&record.id, &checkpoint)?;
-        self.publish_event(
+        self.record_host_fact(
             &record.id,
             "context.compacted",
             json!({

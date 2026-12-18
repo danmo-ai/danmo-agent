@@ -3,6 +3,7 @@ mod compaction;
 mod context;
 mod history;
 mod skills;
+mod timeline;
 pub use attachments::*;
 pub use compaction::*;
 pub use context::*;
@@ -15,8 +16,8 @@ use std::{
 };
 
 use agent_core::{
-    AgentCheckpoint, AgentEvent, AgentTurnLogEntry, RunAccepted, RunRecord, RunResolveContext,
-    RunResult, SkillSnapshot, SubmitRun, ToolContext, WorkspaceResolver,
+    AgentCheckpoint, JournalEntry, ModelHistoryEntry, NewJournalEntry, RunAccepted, RunRecord,
+    RunResolveContext, RunResult, SkillSnapshot, SubmitRun, ToolContext, WorkspaceResolver,
 };
 use agent_runtime::{
     recovery::{resume_turn_with_spec, RecoveryManager, ResumeHandler, ResumeSpec},
@@ -92,13 +93,25 @@ impl WeakEmbeddedAgent {
     pub fn cancel(&self, run_id: &str) -> Result<bool, AgentError> {
         self.upgrade()?.cancel(run_id)
     }
-    pub fn publish_event(
+    pub fn record_permission_decision(
         &self,
         run_id: &str,
-        kind: &str,
+        approval_id: &str,
+        approved: bool,
+        scope: &str,
+    ) -> Result<(), AgentError> {
+        self.upgrade()?
+            .record_permission_decision(run_id, approval_id, approved, scope)
+    }
+    pub fn record_delegate_started(&self, run_id: &str, payload: Value) -> Result<(), AgentError> {
+        self.upgrade()?.record_delegate_started(run_id, payload)
+    }
+    pub fn record_delegate_completed(
+        &self,
+        run_id: &str,
         payload: Value,
     ) -> Result<(), AgentError> {
-        self.upgrade()?.publish_event(run_id, kind, payload)
+        self.upgrade()?.record_delegate_completed(run_id, payload)
     }
 }
 struct ExecutionPreparation {
@@ -167,8 +180,12 @@ impl EmbeddedAgent {
             .expect("tool observer lock") = Some(observer);
     }
 
-    pub fn set_run_config(&self, config: RunConfig) {
-        *self.inner.config.write().expect("run config lock") = config;
+    pub fn set_run_config(&self, mut config: RunConfig) {
+        let mut current = self.inner.config.write().expect("run config lock");
+        // Runtime settings can change between turns. Replacing thresholds and
+        // permission mode must not silently revoke explicit session grants.
+        config.session_grants = current.session_grants.clone();
+        *current = config;
     }
 
     pub fn downgrade(&self) -> WeakEmbeddedAgent {
@@ -256,7 +273,22 @@ impl EmbeddedAgent {
             created_at: now,
             updated_at: now,
         };
-        let record = self.inner.store.create_run(&record)?;
+        let mut user_entry = serde_json::json!({"content":record.request.goal});
+        if !record.request.attachments.is_empty() {
+            user_entry["attachments"] =
+                serde_json::to_value(&record.request.attachments).unwrap_or(Value::Null);
+        }
+        user_entry["presentation"] =
+            user_message_payload(&record.request.goal, &record.request.attachments);
+        let initial = vec![
+            NewJournalEntry::timeline(
+                "turn.started",
+                serde_json::json!({"turnId":record.request.external_turn_id,"agentId":record.request.agent_id,"goal":record.request.goal}),
+            ),
+            NewJournalEntry::model("user", user_entry, true),
+        ];
+        let record = self.inner.store.accept_run(&record, initial)?;
+        notify(&self.inner.notifications);
         if record.id != run_id || record.status != "accepted" {
             return Ok(accepted(record));
         }
@@ -336,26 +368,47 @@ impl EmbeddedAgent {
                 .map_err(|_| AgentError::Provider("agent event channel closed".into()))?;
         }
     }
-    pub fn publish_event(
-        &self,
-        run_id: &str,
-        kind: &str,
-        payload: Value,
-    ) -> Result<(), AgentError> {
+    fn record_host_fact(&self, run_id: &str, kind: &str, payload: Value) -> Result<(), AgentError> {
         self.get(run_id)?;
-        self.inner.store.append_event(run_id, kind, &payload)?;
+        self.inner
+            .store
+            .append_journal(run_id, kind, payload, false, true)?;
         notify(&self.inner.notifications);
         Ok(())
     }
-    pub fn events(&self, run_id: &str, after: u64) -> Result<Vec<AgentEvent>, AgentError> {
-        self.get(run_id)?;
-        Ok(self.inner.store.events(run_id, after)?)
+    pub fn record_permission_decision(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        approved: bool,
+        scope: &str,
+    ) -> Result<(), AgentError> {
+        self.record_host_fact(
+            run_id,
+            "permission.decided",
+            serde_json::json!({"approvalId":approval_id,"approved":approved,"scope":scope}),
+        )
     }
-    pub fn subscribe(
+    pub fn record_delegate_started(&self, run_id: &str, payload: Value) -> Result<(), AgentError> {
+        self.record_host_fact(run_id, "delegate.started", payload)
+    }
+    pub fn record_delegate_completed(
+        &self,
+        run_id: &str,
+        payload: Value,
+    ) -> Result<(), AgentError> {
+        self.record_host_fact(run_id, "delegate.completed", payload)
+    }
+    pub fn journal(&self, run_id: &str, after: u64) -> Result<Vec<JournalEntry>, AgentError> {
+        self.get(run_id)?;
+        Ok(self.inner.store.journal(run_id, after)?)
+    }
+    pub fn subscribe_journal(
         &self,
         run_id: &str,
         after: u64,
-    ) -> Result<impl futures_core::Stream<Item = Result<AgentEvent, AgentError>>, AgentError> {
+    ) -> Result<impl futures_core::Stream<Item = Result<JournalEntry, AgentError>>, AgentError>
+    {
         self.get(run_id)?;
         let inner = self.inner.clone();
         let run_id = run_id.to_owned();
@@ -363,10 +416,10 @@ impl EmbeddedAgent {
         Ok(async_stream::stream! {
             let mut cursor = after;
             loop {
-                match inner.store.events(&run_id, cursor) {
+                match inner.store.journal(&run_id, cursor) {
                     Ok(events) if !events.is_empty() => {
                         for event in events {
-                            cursor = event.seq;
+                            cursor = event.run_seq;
                             yield Ok(event);
                         }
                         // Re-drain before checking terminal state so events
@@ -432,11 +485,11 @@ impl EmbeddedAgent {
     pub fn acknowledge_event(&self, run_id: &str, event_seq: u64) -> Result<bool, AgentError> {
         Ok(self.inner.store.acknowledge_outbox(run_id, event_seq)?)
     }
-    pub fn pending_outbox(&self, limit: usize) -> Result<Vec<AgentEvent>, AgentError> {
-        Ok(self.inner.store.outbox_events(limit)?)
+    pub fn pending_outbox(&self, limit: usize) -> Result<Vec<JournalEntry>, AgentError> {
+        Ok(self.inner.store.outbox_entries(limit)?)
     }
-    pub fn turn_log(&self, run_id: &str) -> Result<Vec<AgentTurnLogEntry>, AgentError> {
-        Ok(self.inner.store.turn_log(run_id)?)
+    pub fn model_history(&self, run_id: &str) -> Result<Vec<ModelHistoryEntry>, AgentError> {
+        Ok(self.inner.store.model_history(run_id)?)
     }
     pub fn recall_tool_result(
         &self,
@@ -455,7 +508,7 @@ impl EmbeddedAgent {
             return Ok(None);
         };
         Ok(recall_from_entries(
-            &self.inner.store.turn_log(&run.id)?,
+            &self.inner.store.model_history(&run.id)?,
             turn_id,
             call_id,
         ))
@@ -471,7 +524,7 @@ impl EmbeddedAgent {
         let runs = self.inner.store.session_runs(session_id)?;
         for run in runs.iter().rev() {
             if let Some(recalled) = recall_from_entries(
-                &self.inner.store.turn_log(&run.id)?,
+                &self.inner.store.model_history(&run.id)?,
                 &run.request.external_turn_id,
                 call_id,
             ) {
@@ -480,6 +533,16 @@ impl EmbeddedAgent {
         }
         Ok(None)
     }
+    pub fn journal_by_kind(&self, kind: &str) -> Result<Vec<agent_core::JournalEntry>, AgentError> {
+        Ok(self.inner.store.journal_by_kind(kind)?)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<(), AgentError> {
+        self.inner.store.delete_session(session_id)?;
+        notify(&self.inner.notifications);
+        Ok(())
+    }
+
     pub fn running(&self) -> Result<Vec<RunRecord>, AgentError> {
         Ok(self.inner.store.running()?)
     }
@@ -508,7 +571,7 @@ impl EmbeddedAgent {
             }
             self.inner.store.set_status(&run.id, "cancelled")?;
             if !self.inner.executing.contains(&run.id) {
-                self.inner.store.append_event(
+                self.inner.store.append_ui_event(
                     &run.id,
                     "turn.failed",
                     &serde_json::json!({
@@ -538,7 +601,7 @@ impl EmbeddedAgent {
             self.inner.store.reopen_run(run_id)?;
             record = self.get(run_id)?;
         }
-        if self.inner.store.turn_log(run_id)?.is_empty() {
+        if self.inner.store.model_history(run_id)?.is_empty() {
             return Err(AgentError::InvalidRun(
                 "cannot resume a run without persisted turn log entries".into(),
             ));
@@ -623,7 +686,7 @@ impl EmbeddedAgent {
         }) else {
             return Ok(());
         };
-        let events = self.inner.store.events(&parent.id, 0)?;
+        let events = self.inner.store.journal(&parent.id, 0)?;
         let Some(started) = events.iter().find(|event| {
             event.kind == "delegate.started"
                 && event.payload["childTurnId"] == record.request.external_turn_id
@@ -638,7 +701,7 @@ impl EmbeddedAgent {
         }) {
             return Ok(());
         }
-        self.inner.store.append_event(
+        self.inner.store.append_ui_event(
             &parent.id,
             "delegate.completed",
             &serde_json::json!({
@@ -744,6 +807,7 @@ impl EmbeddedAgent {
         let log = Arc::new(StoreTurnLog {
             store: self.inner.store.clone(),
             run_id: run_id.clone(),
+            notifications: self.inner.notifications.clone(),
             errors: errors.clone(),
         });
         let runner = TurnRunner {
@@ -765,19 +829,6 @@ impl EmbeddedAgent {
                 .expect("tool observer lock")
                 .clone(),
         };
-        stream.publish(
-            &record.request.external_session_id,
-            &run_id,
-            "turn.started",
-            serde_json::json!({"turnId":record.request.external_turn_id,"agentId":record.request.agent_id,"goal":record.request.goal}),
-        );
-        stream.publish(
-            &record.request.external_session_id,
-            &run_id,
-            "user.message",
-            user_message_payload(&record.request.goal, &record.request.attachments),
-        );
-        log.append("user", serde_json::json!({"content":record.request.goal}));
         let system = agent_runtime::prompt::build_system_prompt_with_checkpoint_env(
             &record.request.system_prompt,
             &execution.snapshot.skills,
@@ -790,11 +841,26 @@ impl EmbeddedAgent {
             llm_types::Role::System,
             vec![llm_types::ContentPart::text(system)],
         )];
-        messages.extend(history_to_messages(&record.request.history));
-        messages.push(agent_runtime::user_message_with_attachments(
-            &record.request.goal,
-            &record.request.attachments,
-        ));
+        let checkpoint = self
+            .inner
+            .store
+            .checkpoint(&record.request.external_session_id)
+            .unwrap_or(None);
+        let (history, history_includes_current) =
+            match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
+                Ok(history) => history,
+                Err(error) => {
+                    self.finish_execution(run_id, Err(RunError::Tool(error.to_string())), errors);
+                    return;
+                }
+            };
+        messages.extend(history);
+        if !history_includes_current {
+            messages.push(agent_runtime::user_message_with_attachments(
+                &record.request.goal,
+                &record.request.attachments,
+            ));
+        }
         let context = TurnContext {
             session_id: record.request.external_session_id.clone(),
             turn_id: run_id.clone(),
@@ -832,7 +898,7 @@ impl EmbeddedAgent {
                 let already_failed = self
                     .inner
                     .store
-                    .events(&run_id, 0)
+                    .journal(&run_id, 0)
                     .unwrap_or_default()
                     .iter()
                     .any(|event| event.kind == "turn.failed");
@@ -875,6 +941,7 @@ impl EmbeddedAgent {
         let log = Arc::new(StoreTurnLog {
             store: self.inner.store.clone(),
             run_id: run_id.clone(),
+            notifications: self.inner.notifications.clone(),
             errors: errors.clone(),
         });
         let tools = execution.registry.schemas();
@@ -922,8 +989,13 @@ impl EmbeddedAgent {
             ),
         };
         let (history, history_includes_current) =
-            retained_resume_history(&self.inner.store, &record, checkpoint.as_ref())
-                .unwrap_or_else(|_| (history_to_messages(&record.request.history), false));
+            match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
+                Ok(history) => history,
+                Err(error) => {
+                    self.finish_execution(run_id, Err(RunError::Tool(error.to_string())), errors);
+                    return;
+                }
+            };
         let outcome = resume_turn_with_spec(
             self.inner.store.clone(),
             stream,
@@ -1018,9 +1090,6 @@ fn retained_resume_history(
     checkpoint: Option<&AgentCheckpoint>,
 ) -> Result<(Vec<llm_types::Message>, bool), AgentError> {
     let runs = store.session_runs(&record.request.external_session_id)?;
-    if runs.len() <= 1 && !record.request.history.is_empty() {
-        return Ok((history_to_messages(&record.request.history), false));
-    }
     let retain_from = checkpoint
         .map(|value| value.retain_from_turn_id.as_str())
         .unwrap_or_default();
@@ -1033,8 +1102,8 @@ fn retained_resume_history(
         if !retain_from.is_empty() && turn_id.as_str() < retain_from {
             continue;
         }
-        let entries = store.turn_log(&run.id)?;
-        let mut retained = turn_log_to_history(&entries);
+        let entries = store.model_history(&run.id)?;
+        let mut retained = model_history_to_messages(&entries);
         if turn_id == retain_from && skip > 0 {
             if skip >= retained.len() {
                 continue;
@@ -1047,7 +1116,7 @@ fn retained_resume_history(
 }
 
 fn recall_from_entries(
-    entries: &[AgentTurnLogEntry],
+    entries: &[ModelHistoryEntry],
     turn_id: &str,
     call_id: &str,
 ) -> Option<agent_core::AgentToolResultRecall> {
@@ -1165,8 +1234,35 @@ struct StoreEventSink {
     errors: Arc<Mutex<Vec<String>>>,
 }
 impl EventSink for StoreEventSink {
-    fn publish(&self, _session_id: &str, turn_id: &str, kind: &str, payload: Value) {
-        match self.store.append_event(turn_id, kind, &payload) {
+    fn publish(&self, _session_id: &str, turn_id: &str, kind: &str, mut payload: Value) {
+        if let Ok(run) = self.store.get(turn_id) {
+            if payload["turnId"].as_str() == Some(turn_id) {
+                payload["turnId"] = Value::String(run.request.external_turn_id.clone());
+            }
+            if kind == "llm.usage" && !run.request.model_id.is_empty() {
+                let model =
+                    if run.request.model_id.contains('/') || run.request.provider_id.is_empty() {
+                        run.request.model_id.clone()
+                    } else {
+                        format!("{}/{}", run.request.provider_id, run.request.model_id)
+                    };
+                payload["model"] = Value::String(model);
+                for key in ["cacheReadTokens", "cacheCreationTokens"] {
+                    if payload[key].as_u64() == Some(0) {
+                        payload.as_object_mut().expect("usage object").remove(key);
+                    }
+                }
+            }
+        }
+        // These events are projections of a visible model fact. StoreTurnLog
+        // commits that fact and its outbox record atomically instead.
+        if matches!(
+            kind,
+            "user.message" | "agent.thinking" | "agent.message" | "tool.completed" | "tool.error"
+        ) {
+            return;
+        }
+        match self.store.append_ui_event(turn_id, kind, &payload) {
             Ok(_) => notify(&self.notifications),
             Err(error) => {
                 self.errors
@@ -1176,13 +1272,36 @@ impl EventSink for StoreEventSink {
             }
         }
     }
+    fn resume_user(&self, _session_id: &str, turn_id: &str, payload: Value) {
+        match self.store.append_ui_event(turn_id, "user", &payload) {
+            Ok(_) => notify(&self.notifications),
+            Err(error) => self
+                .errors
+                .lock()
+                .expect("run persistence errors")
+                .push(error.to_string()),
+        }
+    }
+    fn interaction_pending(&self, _session_id: &str, turn_id: &str, payload: Value) {
+        match self
+            .store
+            .append_ui_event(turn_id, "ask_user.pending", &payload)
+        {
+            Ok(_) => notify(&self.notifications),
+            Err(error) => self
+                .errors
+                .lock()
+                .expect("run persistence errors")
+                .push(error.to_string()),
+        }
+    }
     fn events_since(&self, session_id: &str) -> Vec<Value> {
         let Ok(runs) = self.store.session_runs(session_id) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for run in runs {
-            let Ok(events) = self.store.events(&run.id, 0) else {
+            let Ok(events) = self.store.journal(&run.id, 0) else {
                 continue;
             };
             for event in events {
@@ -1190,7 +1309,7 @@ impl EventSink for StoreEventSink {
                     "runId":run.id,
                     "sessionId":session_id,
                     "turnId":run.id,
-                    "seq":event.seq,
+                    "seq":event.run_seq,
                     "type":event.kind,
                     "payload":event.payload,
                 }));
@@ -1216,15 +1335,29 @@ impl ResumeHandler for EmbeddedResumeHandler {
 struct StoreTurnLog {
     store: Arc<SqliteRunStore>,
     run_id: String,
+    notifications: tokio::sync::watch::Sender<u64>,
     errors: Arc<Mutex<Vec<String>>>,
 }
 impl TurnLog for StoreTurnLog {
     fn append(&self, kind: &str, data: Value) {
-        if let Err(error) = self.store.append_turn_log(&self.run_id, kind, &data) {
+        if let Err(error) = self.store.append_model(&self.run_id, kind, &data) {
             self.errors
                 .lock()
                 .expect("run persistence errors")
                 .push(error.to_string());
+        }
+    }
+    fn append_visible(&self, kind: &str, mut data: Value, presentation: Option<Value>) {
+        if let Some(presentation) = presentation {
+            data["presentation"] = presentation;
+        }
+        match self.store.append_visible_model(&self.run_id, kind, &data) {
+            Ok(_) => notify(&self.notifications),
+            Err(error) => self
+                .errors
+                .lock()
+                .expect("run persistence errors")
+                .push(error.to_string()),
         }
     }
 }
@@ -1371,9 +1504,9 @@ mod tests {
         assert!(first.contains("read_skill"));
         assert!(first.contains("skill_tool"));
         assert!(exchanges[1].request.to_string().contains("FULL SKILL BODY"));
-        let events = agent.events(&result.run_id, 0).unwrap();
+        let events = agent.journal(&result.run_id, 0).unwrap();
         assert!(events.iter().any(|event| {
-            event.kind == "tool.completed" && event.payload["output"] == "FULL SKILL BODY"
+            event.kind == "tool_result" && event.payload["output"] == "FULL SKILL BODY"
         }));
         for name in ["Alpha", "Beta"] {
             assert!(events.iter().any(|event| {
@@ -1470,7 +1603,7 @@ mod tests {
         let execute_tools = exchanges[1].request["Tools"].to_string();
         assert!(execute_tools.contains("table_upsert"));
         assert!(execute_tools.contains("custom_write"));
-        let logs = agent.turn_log(&plan_run_id).unwrap();
+        let logs = agent.model_history(&plan_run_id).unwrap();
         assert!(!logs
             .iter()
             .any(|entry| entry.data.to_string().contains("<plan-mode>")));
@@ -1500,18 +1633,6 @@ mod tests {
                     provider_id: "mock".into(),
                     model_id: "mock/model".into(),
                     goal: "hi".into(),
-                    history: vec![
-                        agent_core::AgentMessage {
-                            role: "user".into(),
-                            content: "hi".into(),
-                            ..Default::default()
-                        },
-                        agent_core::AgentMessage {
-                            role: "assistant".into(),
-                            content: "old answer".into(),
-                            ..Default::default()
-                        },
-                    ],
                     attachments: vec![agent_core::AgentAttachment {
                         mime_type: "image/png".into(),
                         data: "aGk=".into(),
@@ -1528,7 +1649,7 @@ mod tests {
             })
             .unwrap();
         store
-            .append_turn_log("run-history", "assistant", &json!({"content":"unfinished"}))
+            .append_model("run-history", "assistant", &json!({"content":"unfinished"}))
             .unwrap();
         agent.resume("run-history").await.unwrap();
         assert_eq!(
@@ -1542,11 +1663,8 @@ mod tests {
                 .iter()
                 .filter(|message| message["Content"] == "hi")
                 .count(),
-            2
+            1
         );
-        assert!(messages
-            .iter()
-            .any(|message| message["Content"] == "old answer"));
         assert_eq!(messages.last().unwrap()["Content"], "hi");
         // Go ResumeTurn appends a crash-recovered goal without replaying stale
         // v1 attachment blobs from the request.
@@ -1591,10 +1709,10 @@ mod tests {
                 .unwrap();
         }
         store
-            .append_turn_log("run-crash", "user", &json!({"content":"hi"}))
+            .append_model("run-crash", "user", &json!({"content":"hi"}))
             .unwrap();
         store
-            .append_turn_log(
+            .append_model(
                 "run-crash",
                 "assistant",
                 &json!({"tool_calls":[{"id":"echo-id","name":"echo","arguments":{}}]}),
@@ -1639,13 +1757,14 @@ mod tests {
         assert_eq!(empty.status, "failed");
         assert_eq!(empty.summary, "expired (process restarted)");
 
-        let entries = agent.turn_log("run-crash").unwrap();
+        let entries = agent.model_history("run-crash").unwrap();
         assert!(entries.iter().any(|entry| {
             entry.kind == "tool_result" && entry.data["output"] == "expired (process restarted)"
         }));
-        let events = agent.events("run-crash", 0).unwrap();
+        let events = agent.journal("run-crash", 0).unwrap();
         assert!(events.iter().any(|event| {
-            event.kind == "tool.error" && event.payload["error"] == "expired (process restarted)"
+            event.kind == "tool_result"
+                && event.payload["presentation"]["error"] == "expired (process restarted)"
         }));
         assert!(events.iter().any(|event| event.kind == "turn.started"));
         assert!(events.iter().any(|event| event.kind == "session.completed"));
@@ -1710,7 +1829,7 @@ mod tests {
         let mut started = false;
         for _ in 0..100 {
             if agent
-                .events(&accepted.run_id, 0)
+                .journal(&accepted.run_id, 0)
                 .unwrap()
                 .iter()
                 .any(|event| event.kind == "tool.running")
@@ -1778,20 +1897,102 @@ mod tests {
         assert_eq!(result.status, "completed");
         assert_eq!(result.summary, "done");
         let events: Vec<_> = agent
-            .subscribe(&accepted.run_id, 0)
+            .subscribe_journal(&accepted.run_id, 0)
             .unwrap()
             .map(|event| event.unwrap())
             .collect()
             .await;
-        assert!(events.iter().any(|event| {
-            event.kind == "tool.completed" && event.payload["output"] == "echo-ok"
-        }));
+        assert!(events
+            .iter()
+            .any(|event| { event.kind == "tool_result" && event.payload["output"] == "echo-ok" }));
         assert_eq!(events[events.len() - 2].kind, "turn.ended");
         assert_eq!(events.last().unwrap().kind, "session.completed");
-        assert_eq!(agent.turn_log(&accepted.run_id).unwrap().len(), 4);
+        assert_eq!(agent.model_history(&accepted.run_id).unwrap().len(), 4);
         assert_eq!(store.pending_outbox().unwrap().len(), events.len());
         assert!(agent.running().unwrap().is_empty());
         assert!(!agent.cancel(&accepted.run_id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn journal_projects_reasoning_timeline_and_replays_provider_fields() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            llm_types::ChatResponse {
+                content: "first".into(),
+                reasoning: "think".into(),
+                reasoning_signature: Some("sig".into()),
+                redacted_reasoning: Some("redacted".into()),
+                raw: Value::Null,
+                ..Default::default()
+            },
+            TraceChatProvider::text("second"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            Arc::new(SqliteRunStore::in_memory().unwrap()),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        for (index, goal) in ["first goal", "second goal"].into_iter().enumerate() {
+            let accepted = agent
+                .submit(SubmitRun {
+                    command_id: format!("reasoning-{index}"),
+                    external_session_id: "session-reasoning".into(),
+                    external_turn_id: format!("turn-{index}"),
+                    provider_id: "mock".into(),
+                    model_id: "mock/model".into(),
+                    goal: goal.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                agent.wait_result(&accepted.run_id).await.unwrap().status,
+                "completed"
+            );
+        }
+        let exchanges = provider.exchanges();
+        let replay = exchanges[1].request["Messages"].to_string();
+        assert!(replay.contains(r#""ReasoningContent":"think""#));
+        assert!(replay.contains(r#""ReasoningSignature":"sig""#));
+        assert!(replay.contains(r#""ReasoningRedacted":"redacted""#));
+
+        let mut after = Some(0);
+        let mut items = Vec::new();
+        loop {
+            let page = agent
+                .timeline(agent_core::TimelineQuery {
+                    session_id: "session-reasoning".into(),
+                    after,
+                    before: None,
+                    limit: 3,
+                    run_id: None,
+                })
+                .unwrap();
+            let next = page.page.newer_cursor.clone();
+            let more = page.page.has_newer;
+            items.extend(page.items);
+            if !more {
+                break;
+            }
+            after = next.and_then(|cursor| cursor.parse::<u64>().ok());
+        }
+        let assistants: Vec<_> = items
+            .iter()
+            .filter(|item| item.kind == "assistant")
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert_eq!(assistants[0].blocks[0].kind, "thinking");
+        assert_eq!(assistants[0].blocks[0].text.as_deref(), Some("think"));
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item.kind.as_str(), "agent.thinking" | "agent.message")));
+        assert!(!items
+            .iter()
+            .any(|item| item.payload.as_ref().is_some_and(|payload| {
+                payload.get("reasoning_signature").is_some()
+                    || payload.get("reasoning_redacted").is_some()
+            })));
     }
 
     #[tokio::test]
@@ -1987,16 +2188,16 @@ mod tests {
                 .unwrap();
         }
         store
-            .append_turn_log("run-1", "user", &json!({"content":"first goal"}))
+            .append_model("run-1", "user", &json!({"content":"first goal"}))
             .unwrap();
         store
-            .append_turn_log("run-1", "assistant", &json!({"content":"first answer"}))
+            .append_model("run-1", "assistant", &json!({"content":"first answer"}))
             .unwrap();
         store
-            .append_turn_log("run-2", "user", &json!({"content":"second goal"}))
+            .append_model("run-2", "user", &json!({"content":"second goal"}))
             .unwrap();
         store
-            .append_turn_log(
+            .append_model(
                 "run-2",
                 "assistant",
                 &json!({"tool_calls":[{"id":"call-1","name":"write","arguments":{}}]}),
@@ -2052,7 +2253,7 @@ mod tests {
             1
         );
         assert!(contents.contains(&"expired (process restarted)"));
-        let log = store.turn_log("run-2").unwrap();
+        let log = store.model_history("run-2").unwrap();
         assert_eq!(log.len(), 4);
         assert_eq!(log[2].kind, "tool_result");
         assert_eq!(log[3].data["content"], "resumed answer");
@@ -2102,7 +2303,7 @@ mod tests {
         assert_eq!(store.get("run-a").unwrap().status, "cancelled");
         assert_eq!(store.get("run-b").unwrap().status, "cancelled");
         for (id, turn) in [("run-a", "turn-a"), ("run-b", "turn-b")] {
-            let events = store.events(id, 0).unwrap();
+            let events = store.journal(id, 0).unwrap();
             assert!(events.iter().any(|event| {
                 event.kind == "turn.failed"
                     && event.payload["turnId"] == turn

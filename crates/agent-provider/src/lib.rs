@@ -480,7 +480,7 @@ mod tests {
             })
             .unwrap();
         store
-            .append_turn_log("run-frozen", "user", &json!({"content":"hi"}))
+            .append_model("run-frozen", "user", &json!({"content":"hi"}))
             .unwrap();
         agent.resume("run-frozen").await.unwrap();
         let resumed = agent.wait_result("run-frozen").await.unwrap();
