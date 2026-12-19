@@ -3363,4 +3363,115 @@ mod tests {
         record.request.max_steps = 3;
         assert_eq!(agent.remaining_step_budget(&record), 1);
     }
+
+    fn assistant_with_calls(ids: &[&str]) -> Value {
+        json!({"content":"","tool_calls": ids.iter().map(|id| json!({
+            "id":id,"type":"function","function":{"name":"write","arguments":"{}"}
+        })).collect::<Vec<_>>()})
+    }
+
+    async fn recover_one(store: &Arc<SqliteRunStore>, run_id: &str) -> RunResult {
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::with_responses(vec![
+                    TraceChatProvider::text("resumed"),
+                ])),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert_eq!(agent.recover_running().await.unwrap(), 1);
+        agent.wait_result(run_id).await.unwrap()
+    }
+
+    fn tool_results(store: &SqliteRunStore, run_id: &str) -> Vec<(String, String)> {
+        store
+            .model_history(run_id)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == "tool_result")
+            .map(|entry| {
+                (
+                    entry.data["call_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    entry.data["output"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn crash_after_assistant_tool_calls_expires_the_calls_and_resumes() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-c1", "dead", 1, 1);
+        store
+            .append_visible_model("run-c1", "assistant", &assistant_with_calls(&["c1"]))
+            .unwrap();
+        let result = recover_one(&store, "run-c1").await;
+        assert_eq!(result.status, "completed");
+        assert_eq!(
+            tool_results(&store, "run-c1"),
+            vec![("c1".to_string(), "expired (process restarted)".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_mid_batch_keeps_committed_and_settled_results_and_expires_only_lost_calls() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-c2", "dead", 1, 1);
+        store
+            .append_visible_model(
+                "run-c2",
+                "assistant",
+                &assistant_with_calls(&["a", "b", "c"]),
+            )
+            .unwrap();
+        store
+            .append_visible_model(
+                "run-c2",
+                "tool_result",
+                &json!({"call_id":"a","name":"write","output":"a-done"}),
+            )
+            .unwrap();
+        store
+            .settle_tool_result("run-c2", "b", "write", "b-done", "")
+            .unwrap();
+        let result = recover_one(&store, "run-c2").await;
+        assert_eq!(result.status, "completed");
+        assert_eq!(
+            tool_results(&store, "run-c2"),
+            vec![
+                ("a".to_string(), "a-done".to_string()),
+                ("b".to_string(), "b-done".to_string()),
+                ("c".to_string(), "expired (process restarted)".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_before_finish_resumes_to_a_single_terminal_result() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-c3", "dead", 1, 1);
+        store
+            .append_visible_model("run-c3", "assistant", &json!({"content":"almost done"}))
+            .unwrap();
+        let result = recover_one(&store, "run-c3").await;
+        assert_eq!(result.status, "completed");
+        let terminal = store
+            .journal("run-c3", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event.kind.as_str(), "turn.ended" | "turn.failed"))
+            .count();
+        assert!(
+            terminal <= 1,
+            "at most one terminal timeline event, got {terminal}"
+        );
+        assert!(store.lease("run-c3").unwrap().lease_until.is_none());
+    }
 }

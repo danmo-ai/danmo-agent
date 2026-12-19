@@ -182,3 +182,42 @@ Resume 差分包含从 Go 源码生成的 system prompt 和由 Go Schema() 导�
 - Work 沙箱与 MCP 网络策略：`/sandbox/status` 与 exec_shell 已接入 seatbelt/bwrap/host-weak 选择与策略执行、env 过滤；`network=allowlist` 已实现 loopback HTTP/CONNECT allowlist 代理（配置热同步、exec_shell/MCP 代理环境注入、空域名 fail-closed）；MCP stdio 按 deny 策略剥离代理环境（Linux 可用 bwrap 时 unshare-net），allowlist 注入代理；SandboxRuntime 提供 session/turn 临时域名授权并已接入审批/web/browser 工具调用链；podman/docker/apple-container 容器后端（镜像 tar 加载/tag、per-project 容器、exec、env/凭据 bind、资源限制、降级与 teardown；apple-container 含 system start、host.container.internal DNS、proxy 重写与 CLI 参数差异）已迁移；
 - 新增恢复/压缩/裁减边界尚未全部生成 Go fixture 做 RunTrace 零差异冻结，当前主要是行为测试 + 原有 16 个全量差分夹具；
 - 审批持久化/等待失败、审批 backoff 取消、delegation 完整场景、真实 SQLite/Host 适配和 REST API 全量差分仍待归零，Go Loop 保持生产真相。
+## 10. 有意偏离 Go 的 Loop 加固（agent loop 复核）
+
+以下行为是对 Go Loop 的**有意改进**，原有 16 个 RunTrace 差分夹具仍为零差异；偏离只在默认关闭的开关打开时、Go 没有对应能力时，或在崩溃/异常路径上出现：
+
+- **Turn Log 写失败即中止**：`TurnLog::append*` 返回 `Result`，写失败时 run 以 `RunError::Persistence` 结束，不再静默继续。assistant(tool_calls) 若没落盘，工具不会执行。Go 只记录日志后继续执行。
+- **`tool.settled` 内部记录**：每个工具一完成就写一条不进模型、不进时间线的 journal 记录（flags=0）。恢复时，已 settled 的调用会补写真实输出（`tool.completed` / `tool.error`），只有真正丢失的调用才写 `expired (process restarted)`。Go 会把整批调用全部关为 expired。
+- **取消空闲 run**：对 accepted 或排队中的 run，`cancel()` 在同一事务里写入 cancelled 终态结果和 `turn.failed`，`wait_result` 不会再悬挂。
+- **run 任务 panic 监督**：spawn 出的 loop 如果 panic 或被 abort，supervisor 会补写 `turn.failed` 并 finish 为 failed，同时释放 session 和 executing 槽位。
+- **租约与重试上限**：`runs` 表新增 `owner_id/lease_until/attempt`（migration v5）。本进程正在执行的 run 由 supervisor 每 `run_lease_ttl/3` 续约；`recover_running` 会跳过本进程活动的 run，以及其他进程持有未过期租约的 run。每次接管 `attempt+1`，达到 `max_run_attempts` 后直接 failed（`abandoned after N attempts`），不再无限恢复。
+- **孤立审批与提问**：SQLite RecoveryStore 根据 journal 判断哪些 `permission.ask` 没有对应的 `permission.decided`，恢复时补写 `permission.decided{approved:false}`（payload 与 Go 相同）。为被关闭的 ask_user 调用额外补发 `ask_user.expired`（Go 没有这个事件）。新增 `EmbeddedAgent::waiting_for` 查询 run 当前卡在审批还是提问上。
+- **超时**（`RunConfig` 新字段，默认全部为 `None`，即与 Go 一致）：
+  - `llm_call_timeout`：provider 调用超时按可重试的 LLM 失败处理。
+  - `tool_timeout` 与 `ToolHandler::timeout()`：超时作为工具错误返回，错误文本为 `tool timed out after …`；Interaction 类工具不受全局默认超时约束。
+  - `approval_timeout`：等待超时按拒绝处理，并发布 `permission.decided{approved:false, reason:"timeout"}`。
+- **LLM 错误分类**：新增 `RunError::LlmFatal` / `RunError::ContextOverflow`，以及按消息文本分类的 `RunError::from_llm_message`。
+  - fatal 错误立即失败，不重试。
+  - 上下文超限时先强制压缩再重试，且不追加 retry 提示；压缩后体积不再变小则失败。
+  - 普通 `Llm(String)` 的行为与 Go 一致。
+- **恢复排序与终态来源**：
+  - running turn 先按 nested，再按 `created_at` 由新到旧排序（之前是按随机 UUID 排序），保证每个 session 恢复的是最新的父 turn。
+  - journal 中已提交的 `tool_result` 也算工具终态。
+- **Loop 细节**：
+  - 开启压缩时，第 1 步也会做压力检查，避免恢复时带着超长历史直接请求。
+  - doom 检测的 key 改为 `tool + describe + hash(tool_input_key(arguments))`，同一文件写入不同内容不再被误判为死循环。
+  - 跨 turn 加载历史时，过滤掉其他 turn 的 MAX_STEPS 提示和 LLM retry 提示（按内容识别，Turn Log 格式不变）。
+  - resume 时扣除之前已开始的步数（至少保留 1 步）。
+- **可观测性**：
+  - 每个 turn 有一个 `tracing` span（session_id/turn_id/model），并记录结束状态、步数和 `duration_ms`。
+  - 工具调用和 LLM 调用记录 `duration_ms`。
+  - 耗时只进 tracing，不进入 parity 事件。
+  - store 的 `eprintln!` 改为 `tracing::error!`。
+- **SQLite**：
+  - `busy_timeout=5000`。
+  - Mutex 中毒后自动恢复，一次 panic 不会让整个 store 永久不可用。
+  - `mark_running` 只能从 accepted 状态转入，避免覆盖已落地的取消。
+
+崩溃点覆盖（`crates/agent/src/lib.rs` 的 `crash_*` 和 `recovery_*` 测试）：assistant(tool_calls) 后崩溃、批次中途崩溃（已提交 + 已 settled + 丢失三种调用混合）、审批等待和 ask_user 等待中崩溃、finish 前崩溃、持有活租约的 run、反复崩溃达到上限。
+
+后续可选（未做）：SQLite 单写线程/批量提交；`notifications` 目前是全局 watch，订阅者会被所有 run 唤醒，可改为按 run 分发。
