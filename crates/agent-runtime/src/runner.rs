@@ -203,6 +203,77 @@ pub enum RunError {
     Tool(String),
     #[error("turn log persistence failed: {0}")]
     Persistence(String),
+    /// Provider error that retrying cannot fix (bad credentials, unknown model,
+    /// malformed request).
+    #[error("{0}")]
+    LlmFatal(String),
+    /// The provider rejected the prompt for exceeding the context window.
+    #[error("{0}")]
+    ContextOverflow(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmErrorKind {
+    Retryable,
+    Fatal,
+    ContextOverflow,
+}
+
+impl RunError {
+    /// Maps a provider error message to the variant the step loop acts on.
+    /// Providers that know the HTTP status should construct the variant
+    /// directly; this is the fallback for plain messages.
+    pub fn from_llm_message(message: impl Into<String>) -> Self {
+        let message = message.into();
+        match classify_llm_message(&message) {
+            LlmErrorKind::Retryable => RunError::Llm(message),
+            LlmErrorKind::Fatal => RunError::LlmFatal(message),
+            LlmErrorKind::ContextOverflow => RunError::ContextOverflow(message),
+        }
+    }
+
+    pub fn llm_kind(&self) -> LlmErrorKind {
+        match self {
+            RunError::LlmFatal(_) => LlmErrorKind::Fatal,
+            RunError::ContextOverflow(_) => LlmErrorKind::ContextOverflow,
+            RunError::Llm(message)
+                if classify_llm_message(message) == LlmErrorKind::ContextOverflow =>
+            {
+                LlmErrorKind::ContextOverflow
+            }
+            _ => LlmErrorKind::Retryable,
+        }
+    }
+}
+
+fn classify_llm_message(message: &str) -> LlmErrorKind {
+    let lower = message.to_ascii_lowercase();
+    const OVERFLOW: &[&str] = &[
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "prompt is too long",
+        "too many tokens",
+        "input is too long",
+    ];
+    const FATAL: &[&str] = &[
+        "invalid_api_key",
+        "invalid api key",
+        "incorrect api key",
+        "unauthorized",
+        "authentication",
+        "permission_denied",
+        "model_not_found",
+        "does not exist",
+        "invalid_request_error",
+    ];
+    if OVERFLOW.iter().any(|needle| lower.contains(needle)) {
+        LlmErrorKind::ContextOverflow
+    } else if FATAL.iter().any(|needle| lower.contains(needle)) {
+        LlmErrorKind::Fatal
+    } else {
+        LlmErrorKind::Retryable
+    }
 }
 
 #[async_trait]
@@ -483,7 +554,21 @@ impl TurnRunner {
             request.presence_penalty = context.generation.presence_penalty;
             request.stop = context.generation.stop.clone();
             request.reasoning = context.generation.reasoning.clone();
-            let response = self.provider.chat(request, cancellation.clone()).await;
+            let started = std::time::Instant::now();
+            let chat = self.provider.chat(request, cancellation.clone());
+            let response = match config.llm_call_timeout {
+                Some(limit) => match tokio::time::timeout(limit, chat).await {
+                    Ok(response) => response,
+                    Err(_) => Err(RunError::Llm(format!("LLM call timed out after {limit:?}"))),
+                },
+                None => chat.await,
+            };
+            tracing::debug!(
+                step,
+                duration_ms = started.elapsed().as_millis() as u64,
+                ok = response.is_ok(),
+                "llm call"
+            );
             let response = match response {
                 Ok(response) => response,
                 Err(RunError::Cancelled) => return Err(RunError::Cancelled),
@@ -492,6 +577,7 @@ impl TurnRunner {
                         return Err(RunError::Cancelled);
                     }
                     failures += 1;
+                    let kind = error.llm_kind();
                     let message = error.to_string();
                     self.stream.publish(
                         &context.session_id,
@@ -499,12 +585,23 @@ impl TurnRunner {
                         "error",
                         json!({"message":message,"kind":"llm"}),
                     );
-                    if failures >= config.max_llm_failures {
+                    let overflow_unfixable = kind == LlmErrorKind::ContextOverflow && {
+                        let before = messages_byte_size(&context.messages);
+                        context.messages =
+                            force_compact_messages(std::mem::take(&mut context.messages), &config);
+                        messages_byte_size(&context.messages) >= before
+                    };
+                    if kind == LlmErrorKind::Fatal
+                        || overflow_unfixable
+                        || failures >= config.max_llm_failures
+                    {
                         final_report = Some(RunReport {
                             status: "failed".into(),
-                            summary: format!(
-                                "LLM call failed {failures} times in a row: {message}"
-                            ),
+                            summary: if failures >= config.max_llm_failures {
+                                format!("LLM call failed {failures} times in a row: {message}")
+                            } else {
+                                format!("LLM call failed and cannot be retried: {message}")
+                            },
                             confidence: 0.2,
                             steps_used: step,
                             max_prompt_tokens,
@@ -516,6 +613,9 @@ impl TurnRunner {
                             json!({"step":step}),
                         );
                         break;
+                    }
+                    if kind == LlmErrorKind::ContextOverflow {
+                        continue;
                     }
                     let retry = format!(
                         "[System: LLM call failed — {message}. Please retry or respond in text.]"
@@ -1699,6 +1799,19 @@ fn compact_messages(
     if !pressure {
         return messages;
     }
+    shrink_messages(messages, config)
+}
+
+/// Compaction without the pressure check, for when the provider has already
+/// rejected the prompt as too long.
+fn force_compact_messages(messages: Vec<Message>, config: &RunConfig) -> Vec<Message> {
+    if messages.len() <= 1 {
+        return messages;
+    }
+    shrink_messages(keep_complete_tool_pairs(messages), config)
+}
+
+fn shrink_messages(mut messages: Vec<Message>, config: &RunConfig) -> Vec<Message> {
     let protected = recent_tool_call_ids(&messages, config.keep_recent_tool_steps);
     messages = dedup_tool_results(messages);
     messages = prune_tool_results(messages, config.tool_truncate_chars, &protected);
@@ -2645,6 +2758,151 @@ mod loop_robustness_tests {
             },
             provider,
         )
+    }
+
+    struct ScriptedProvider {
+        results: std::sync::Mutex<std::collections::VecDeque<Result<ChatResponse, RunError>>>,
+        hang_first: bool,
+        calls: AtomicUsize,
+        prompt_bytes: std::sync::Mutex<Vec<usize>>,
+    }
+    impl ScriptedProvider {
+        fn new(results: Vec<Result<ChatResponse, RunError>>, hang_first: bool) -> Arc<Self> {
+            Arc::new(Self {
+                results: std::sync::Mutex::new(results.into()),
+                hang_first,
+                calls: AtomicUsize::new(0),
+                prompt_bytes: std::sync::Mutex::new(vec![]),
+            })
+        }
+    }
+    #[async_trait]
+    impl ChatProvider for ScriptedProvider {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+            _cancellation: CancellationToken,
+        ) -> Result<ChatResponse, RunError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.prompt_bytes
+                .lock()
+                .unwrap()
+                .push(messages_byte_size(&request.messages));
+            if call == 0 && self.hang_first {
+                std::future::pending::<()>().await;
+            }
+            self.results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(TraceChatProvider::text("done")))
+        }
+    }
+    fn scripted_runner(provider: Arc<ScriptedProvider>) -> TurnRunner {
+        TurnRunner {
+            provider,
+            stream: Arc::new(TraceEventSink::default()),
+            log: Arc::new(TraceTurnLog::default()),
+            registry: ToolRegistry::default(),
+            approval: None,
+            observer: None,
+        }
+    }
+
+    #[test]
+    fn provider_messages_are_classified_by_what_retrying_can_fix() {
+        assert_eq!(
+            RunError::from_llm_message("HTTP 401: invalid api key").llm_kind(),
+            LlmErrorKind::Fatal
+        );
+        assert_eq!(
+            RunError::from_llm_message("This model's maximum context length is 8192 tokens")
+                .llm_kind(),
+            LlmErrorKind::ContextOverflow
+        );
+        assert_eq!(
+            RunError::Llm("prompt is too long: 210000 tokens".into()).llm_kind(),
+            LlmErrorKind::ContextOverflow
+        );
+        assert_eq!(
+            RunError::from_llm_message("503 overloaded").llm_kind(),
+            LlmErrorKind::Retryable
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_llm_error_fails_the_turn_without_retrying() {
+        let provider = ScriptedProvider::new(
+            vec![
+                Err(RunError::from_llm_message("HTTP 401: invalid api key")),
+                Ok(TraceChatProvider::text("never")),
+            ],
+            false,
+        );
+        let report = scripted_runner(provider.clone())
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    max_llm_failures: 3,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status, "failed");
+        assert!(report.summary.contains("cannot be retried"));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn context_overflow_compacts_and_retries_with_a_smaller_prompt() {
+        let provider = ScriptedProvider::new(
+            vec![
+                Err(RunError::ContextOverflow("prompt is too long".into())),
+                Ok(TraceChatProvider::text("fits now")),
+            ],
+            false,
+        );
+        let mut context = TurnContext::minimal("mock/model");
+        for index in 0..8 {
+            context
+                .messages
+                .push(Message::user(&format!("{index}{}", "x".repeat(4_000))));
+            context.messages.push(Message::new(
+                Role::Assistant,
+                text_parts(&format!("{index}{}", "y".repeat(4_000))),
+            ));
+        }
+        context.messages.push(Message::user("latest question"));
+        let report = scripted_runner(provider.clone())
+            .run(context, RunConfig::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(report.status, "done");
+        let sizes = provider.prompt_bytes.lock().unwrap().clone();
+        assert_eq!(sizes.len(), 2);
+        assert!(sizes[1] < sizes[0], "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn hung_llm_call_times_out_and_is_retried() {
+        let provider = ScriptedProvider::new(vec![Ok(TraceChatProvider::text("second try"))], true);
+        let report = scripted_runner(provider.clone())
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    max_llm_failures: 3,
+                    llm_call_timeout: Some(Duration::from_millis(20)),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status, "done");
+        assert_eq!(report.summary, "second try");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
