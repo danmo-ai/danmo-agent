@@ -140,11 +140,12 @@ pub struct TraceTurnLog {
     entries: Mutex<Vec<Value>>,
 }
 impl TurnLog for TraceTurnLog {
-    fn append(&self, typ: &str, data: Value) {
+    fn append(&self, typ: &str, data: Value) -> Result<(), RunError> {
         self.entries
             .lock()
             .unwrap()
             .push(json!({"type":typ,"data":data}));
+        Ok(())
     }
 }
 

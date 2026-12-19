@@ -879,7 +879,6 @@ impl EmbeddedAgent {
             store: self.inner.store.clone(),
             run_id: run_id.clone(),
             notifications: self.inner.notifications.clone(),
-            errors: errors.clone(),
         });
         let runner = TurnRunner {
             provider,
@@ -1031,7 +1030,6 @@ impl EmbeddedAgent {
             store: self.inner.store.clone(),
             run_id: run_id.clone(),
             notifications: self.inner.notifications.clone(),
-            errors: errors.clone(),
         });
         let tools = execution.registry.schemas();
         let runner = TurnRunner {
@@ -1445,29 +1443,33 @@ struct StoreTurnLog {
     store: Arc<SqliteRunStore>,
     run_id: String,
     notifications: tokio::sync::watch::Sender<u64>,
-    errors: Arc<Mutex<Vec<String>>>,
 }
 impl TurnLog for StoreTurnLog {
-    fn append(&self, kind: &str, data: Value) {
-        if let Err(error) = self.store.append_model(&self.run_id, kind, &data) {
-            self.errors
-                .lock()
-                .expect("run persistence errors")
-                .push(error.to_string());
-        }
+    fn append(&self, kind: &str, data: Value) -> Result<(), RunError> {
+        self.store
+            .append_model(&self.run_id, kind, &data)
+            .map(|_| ())
+            .map_err(|error| RunError::Persistence(error.to_string()))
     }
-    fn append_visible(&self, kind: &str, mut data: Value, presentation: Option<Value>) {
+    fn append_visible(
+        &self,
+        kind: &str,
+        mut data: Value,
+        presentation: Option<Value>,
+    ) -> Result<(), RunError> {
         if let Some(presentation) = presentation {
             data["presentation"] = presentation;
         }
-        match self.store.append_visible_model(&self.run_id, kind, &data) {
-            Ok(_) => notify(&self.notifications),
-            Err(error) => self
-                .errors
-                .lock()
-                .expect("run persistence errors")
-                .push(error.to_string()),
-        }
+        self.store
+            .append_visible_model(&self.run_id, kind, &data)
+            .map_err(|error| RunError::Persistence(error.to_string()))?;
+        notify(&self.notifications);
+        Ok(())
+    }
+    fn settle(&self, call_id: &str, name: &str, output: &str, error: &str) -> Result<(), RunError> {
+        self.store
+            .settle_tool_result(&self.run_id, call_id, name, output, error)
+            .map_err(|error| RunError::Persistence(error.to_string()))
     }
 }
 

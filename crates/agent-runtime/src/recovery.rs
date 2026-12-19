@@ -1030,8 +1030,9 @@ mod tests {
         turn_id: String,
     }
     impl crate::TurnLog for StoreTurnLog {
-        fn append(&self, typ: &str, data: Value) {
+        fn append(&self, typ: &str, data: Value) -> Result<(), RunError> {
             self.store.append(&self.turn_id, typ, data);
+            Ok(())
         }
     }
 
