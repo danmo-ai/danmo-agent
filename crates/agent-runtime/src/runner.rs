@@ -26,6 +26,7 @@ STRICT REQUIREMENTS:
 
 This is your FINAL response for this turn.
 </system-reminder>"#;
+pub const LLM_RETRY_PROMPT_PREFIX: &str = "[System: LLM call failed — ";
 const TOOL_ERROR_HINT: &str = "\n[Analyze the error above and try a different approach.]";
 const READ_SKILL_PRUNE_MARKER: &str = "[read_skill result truncated by context compaction";
 const READ_SKILL_PRUNE_PLACEHOLDER: &str = "[read_skill result truncated by context compaction — original text omitted. Call read_skill again with the same path if you still need it.]";
@@ -511,7 +512,7 @@ impl TurnRunner {
             if cancellation.is_cancelled() {
                 return Err(RunError::Cancelled);
             }
-            if config.compaction_enabled && step > 1 {
+            if config.compaction_enabled {
                 context.messages = compact_messages(
                     context.messages,
                     &config,
@@ -618,7 +619,7 @@ impl TurnRunner {
                         continue;
                     }
                     let retry = format!(
-                        "[System: LLM call failed — {message}. Please retry or respond in text.]"
+                        "{LLM_RETRY_PROMPT_PREFIX}{message}. Please retry or respond in text.]"
                     );
                     context.messages.push(Message::user(&retry));
                     self.log.append("user", json!({"content":retry}))?;
@@ -845,7 +846,12 @@ impl TurnRunner {
                 slot.describe = handler.describe(&call.arguments);
                 slot.handler = Some(handler.clone());
             }
-            if doom.track(&call.name, &slot.describe, config.doom_loop_threshold) {
+            if doom.track(
+                &call.name,
+                &slot.describe,
+                &call.arguments,
+                config.doom_loop_threshold,
+            ) {
                 slot.content = "doom loop detected".into();
                 slot.done = true;
                 slot.doom = true;
@@ -1510,13 +1516,19 @@ struct DoomState {
     patterns: Vec<String>,
 }
 impl DoomState {
-    fn track(&mut self, tool: &str, describe: &str, threshold: usize) -> bool {
+    /// The description alone is lossy (truncated, and often just the target
+    /// path), so the full argument set is part of the key: editing one file
+    /// with different content is progress, not a loop.
+    fn track(&mut self, tool: &str, describe: &str, arguments: &Value, threshold: usize) -> bool {
+        use std::hash::{Hash, Hasher};
         let description = if describe.len() > 200 {
             &describe[..truncate_utf8(describe, 200)]
         } else {
             describe
         };
-        let key = format!("{tool}\0{description}");
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tool_input_key(arguments).hash(&mut hasher);
+        let key = format!("{tool}\0{description}\0{:016x}", hasher.finish());
         if self.last_key == key {
             self.streak += 1;
         } else {
@@ -2807,6 +2819,24 @@ mod loop_robustness_tests {
             approval: None,
             observer: None,
         }
+    }
+
+    #[test]
+    fn doom_detection_keys_on_arguments_not_just_the_description() {
+        let mut doom = DoomState::default();
+        for index in 0..5 {
+            assert!(!doom.track(
+                "edit",
+                "edit src/lib.rs",
+                &json!({"path":"src/lib.rs","new":format!("v{index}")}),
+                3
+            ));
+        }
+        let mut doom = DoomState::default();
+        let same = json!({"path":"src/lib.rs","new":"v1"});
+        assert!(!doom.track("edit", "edit src/lib.rs", &same, 3));
+        assert!(!doom.track("edit", "edit src/lib.rs", &same, 3));
+        assert!(doom.track("edit", "edit src/lib.rs", &same, 3));
     }
 
     #[test]

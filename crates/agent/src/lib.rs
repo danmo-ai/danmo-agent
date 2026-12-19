@@ -1130,7 +1130,7 @@ impl EmbeddedAgent {
                 model: record.request.model.model_ref(),
                 profile,
                 generation,
-                max_steps: record.request.max_steps,
+                max_steps: self.remaining_step_budget(&record),
                 tools,
                 turn_context: record.request.context,
                 history,
@@ -1151,6 +1151,29 @@ impl EmbeddedAgent {
         )
         .await;
         self.finish_execution(run_id, outcome, errors);
+    }
+
+    /// Steps already started before a crash count against the run's budget, so
+    /// a run that keeps getting resumed cannot loop forever. At least one step
+    /// is left for the final summary.
+    fn remaining_step_budget(&self, record: &RunRecord) -> usize {
+        let budget = if record.request.max_steps == 0 {
+            self.run_config().max_steps
+        } else {
+            record.request.max_steps
+        };
+        let used = self
+            .inner
+            .store
+            .journal(&record.id, 0)
+            .map(|events| {
+                events
+                    .iter()
+                    .filter(|event| event.kind == "step.started")
+                    .count()
+            })
+            .unwrap_or(0);
+        budget.saturating_sub(used).max(1)
     }
 
     /// A panic inside the loop must still end the run; otherwise the result
@@ -1328,6 +1351,9 @@ fn retained_resume_history(
                 continue;
             }
             retained = retained.into_iter().skip(skip).collect();
+        }
+        if run.id != record.id {
+            retained.retain(|message| !history::is_synthetic_turn_prompt(message));
         }
         messages.extend(keep_complete_turn_pairs(retained));
     }
@@ -3253,5 +3279,88 @@ mod tests {
             .iter()
             .any(|event| event.kind == "ask_user.expired" && event.payload["callId"] == "ask-1"));
         assert_eq!(agent.waiting_for("run-waiting").unwrap(), None);
+    }
+
+    #[test]
+    fn later_turns_do_not_replay_loop_control_prompts_from_earlier_turns() {
+        let store = SqliteRunStore::in_memory().unwrap();
+        for (id, turn) in [("run-1", "turn-1"), ("run-2", "turn-2")] {
+            store
+                .create_run(&RunRecord {
+                    id: id.into(),
+                    command_id: format!("cmd-{id}"),
+                    request: SubmitRun {
+                        command_id: format!("cmd-{id}"),
+                        external_session_id: "shared".into(),
+                        external_turn_id: turn.into(),
+                        goal: "goal".into(),
+                        ..Default::default()
+                    },
+                    provider_snapshot: None,
+                    model_profile: Default::default(),
+                    status: "running".into(),
+                    result: None,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+        }
+        for entry in [
+            json!({"content":"first goal"}),
+            json!({"content":agent_runtime::MAX_STEPS_PROMPT}),
+        ] {
+            store.append_visible_model("run-1", "user", &entry).unwrap();
+        }
+        store
+            .append_visible_model("run-1", "assistant", &json!({"content":"summary"}))
+            .unwrap();
+        let retry = format!(
+            "{}boom. Please retry or respond in text.]",
+            agent_runtime::LLM_RETRY_PROMPT_PREFIX
+        );
+        store
+            .append_visible_model("run-2", "user", &json!({"content":"second goal"}))
+            .unwrap();
+        store
+            .append_visible_model("run-2", "user", &json!({"content":retry}))
+            .unwrap();
+        let record = store.get("run-2").unwrap();
+        let (messages, _) = retained_resume_history(&store, &record, None).unwrap();
+        let texts: Vec<String> = messages
+            .iter()
+            .map(|message| message.text_content())
+            .collect();
+        assert!(texts.contains(&"first goal".to_string()));
+        assert!(texts.contains(&"summary".to_string()));
+        assert!(!texts
+            .iter()
+            .any(|text| text == agent_runtime::MAX_STEPS_PROMPT));
+        assert!(
+            texts.contains(&retry),
+            "the current turn keeps its own retry notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_runs_only_get_the_steps_they_have_left() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        idle_run(&store, "run-budget", "running");
+        for step in 1..=4 {
+            store
+                .append_ui_event("run-budget", "step.started", &json!({"step":step}))
+                .unwrap();
+        }
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::default()),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        let mut record = store.get("run-budget").unwrap();
+        record.request.max_steps = 6;
+        assert_eq!(agent.remaining_step_budget(&record), 2);
+        record.request.max_steps = 3;
+        assert_eq!(agent.remaining_step_budget(&record), 1);
     }
 }
