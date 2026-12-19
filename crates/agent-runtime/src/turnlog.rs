@@ -261,7 +261,7 @@ pub fn tool_calls_from_data(data: Option<&Value>) -> Vec<ToolCall> {
     out
 }
 
-/// Mirrors Go `entriesToChatMessages` (whitelist + trimmed entries).
+/// Converts persisted entries to chat messages (whitelisted kinds, trimmed).
 pub fn entries_to_messages(entries: &[Value]) -> Vec<Message> {
     let trimmed = trimmed_turn_entries(entries);
     let mut out = Vec::new();

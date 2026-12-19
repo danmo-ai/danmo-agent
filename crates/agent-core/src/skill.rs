@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkillDescriptor {
-    /// Skill id shown to the model (`<available_skills><id>`), matching Go's
-    /// skill folder id when available.
+    /// Skill id shown to the model (`<available_skills><id>`), the skill folder id
+    /// when available.
     pub id: String,
     /// Opaque logical path used for `read_skill` lookups. Only SkillProvider interprets it.
     pub path: String,

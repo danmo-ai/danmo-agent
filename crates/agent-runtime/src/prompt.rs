@@ -1,7 +1,5 @@
 // Generated from danmo-work/core/runtime/prompt_builder.go raw string blocks.
 
-// Do not paraphrase these prompts: they are part of the Go/Rust differential contract.
-
 pub const ASK_USER_POLICY: &str = r##"<ask-user-policy>
 When you need clarification, a decision, missing inputs, or approval before proceeding, you MUST call the ask_user tool. Do NOT ask the user in a plain assistant message — that ends the turn without waiting for an answer.
 

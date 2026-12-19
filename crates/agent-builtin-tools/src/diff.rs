@@ -155,7 +155,7 @@ fn write_hunk(out: &mut String, ops: &[DiffOp], start: usize, end: usize) {
     }
 }
 
-/// Go core/textdiff.Unified compatible diff.
+/// Unified diff of two file contents, labelled with `path`.
 pub fn unified_diff(path: &str, old_content: &str, new_content: &str) -> String {
     let old_lines = split_lines(old_content);
     let new_lines = split_lines(new_content);
