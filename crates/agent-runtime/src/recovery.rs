@@ -48,6 +48,11 @@ pub trait RecoveryStore: Send + Sync {
         None
     }
     fn entries(&self, turn_id: &str) -> Vec<Value>;
+    /// Tool outcomes recorded by `TurnLog::settle` in completion order, each
+    /// `{"call_id","name","output","error"}`. Stores without them return none.
+    fn settled_tool_results(&self, _turn_id: &str) -> Vec<Value> {
+        Vec::new()
+    }
     fn append(&self, turn_id: &str, typ: &str, data: Value);
     fn create_turn(&self, turn: TurnRecord);
     fn end_turn(&self, id: &str, status: &str);
@@ -68,8 +73,17 @@ pub struct MemoryRecoveryStore {
     sessions: Mutex<BTreeMap<String, SessionRecord>>,
     approvals: Mutex<BTreeMap<String, ApprovalRecord>>,
     entries: Mutex<BTreeMap<String, Vec<Value>>>,
+    settled: Mutex<BTreeMap<String, Vec<Value>>>,
 }
 impl MemoryRecoveryStore {
+    pub fn add_settled(&self, turn_id: &str, outcome: Value) {
+        self.settled
+            .lock()
+            .unwrap()
+            .entry(turn_id.into())
+            .or_default()
+            .push(outcome);
+    }
     pub fn add_session(&self, session: SessionRecord) {
         self.sessions
             .lock()
@@ -123,6 +137,14 @@ impl RecoveryStore for MemoryRecoveryStore {
     }
     fn entries(&self, turn_id: &str) -> Vec<Value> {
         self.entries
+            .lock()
+            .unwrap()
+            .get(turn_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn settled_tool_results(&self, turn_id: &str) -> Vec<Value> {
+        self.settled
             .lock()
             .unwrap()
             .get(turn_id)
@@ -506,6 +528,7 @@ pub fn close_incomplete_tool_pairs(
     if order.is_empty() {
         return;
     }
+    let mut settled = unconsumed_settled_results(store, turn_id, &entries);
     for call_id in order {
         let Some(info) = by_id.remove(&call_id) else {
             continue;
@@ -515,17 +538,52 @@ pub fn close_incomplete_tool_pairs(
         } else {
             info.name.clone()
         };
+        let mut replayed = None;
         for call in info.jsonl_calls {
             let result_name = if call.name.is_empty() {
                 name.clone()
             } else {
                 call.name
             };
-            store.append(
-                turn_id,
-                "tool_result",
-                json!({"call_id":call.call_id,"name":result_name,"output":RECOVERY_TOOL_CLOSED_REASON}),
-            );
+            let outcome = settled
+                .get_mut(&call.call_id)
+                .and_then(std::collections::VecDeque::pop_front);
+            match outcome {
+                Some(outcome) => {
+                    let output = outcome["output"].as_str().unwrap_or_default().to_string();
+                    let error = outcome["error"].as_str().unwrap_or_default().to_string();
+                    let presentation = if error.is_empty() {
+                        json!({"status":"completed"})
+                    } else {
+                        json!({"status":"error","error":error})
+                    };
+                    store.append(
+                        turn_id,
+                        "tool_result",
+                        json!({"call_id":call.call_id,"name":result_name,"output":output,"presentation":presentation}),
+                    );
+                    replayed = Some((output, error));
+                }
+                None => store.append(
+                    turn_id,
+                    "tool_result",
+                    json!({"call_id":call.call_id,"name":result_name,"output":RECOVERY_TOOL_CLOSED_REASON}),
+                ),
+            }
+        }
+        if let Some((output, error)) = replayed.filter(|_| !state.terminal.contains(&call_id)) {
+            let payload = if error.is_empty() {
+                json!({"callId":call_id,"name":name,"status":"completed","output":output})
+            } else {
+                json!({"callId":call_id,"name":name,"status":"error","error":error})
+            };
+            let kind = if error.is_empty() {
+                "tool.completed"
+            } else {
+                "tool.error"
+            };
+            stream.publish(session_id, turn_id, kind, payload);
+            state.terminal.insert(call_id.clone());
         }
         if !state.terminal.contains(&call_id) {
             let mut payload = json!({"callId":call_id,"name":name,"status":"error","error":RECOVERY_TOOL_CLOSED_REASON});
@@ -566,6 +624,35 @@ pub fn close_incomplete_tool_pairs(
             &mut state,
         );
     }
+}
+
+/// Settled outcomes not yet committed as a tool_result, per call id in order.
+/// Earlier invocations that reuse a call id already consumed their entries.
+fn unconsumed_settled_results(
+    store: &dyn RecoveryStore,
+    turn_id: &str,
+    entries: &[Value],
+) -> BTreeMap<String, std::collections::VecDeque<Value>> {
+    let mut committed: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in entries {
+        if entry["type"] == "tool_result" {
+            if let Some(id) = entry["data"]["call_id"].as_str() {
+                *committed.entry(id.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let mut out: BTreeMap<String, std::collections::VecDeque<Value>> = BTreeMap::new();
+    for outcome in store.settled_tool_results(turn_id) {
+        let Some(id) = outcome["call_id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if let Some(skip) = committed.get_mut(id).filter(|skip| **skip > 0) {
+            *skip -= 1;
+            continue;
+        }
+        out.entry(id.to_string()).or_default().push_back(outcome);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -983,6 +1070,53 @@ mod tests {
             "{:#?}",
             diff(&expected, &trace).differences
         );
+    }
+
+    #[test]
+    fn close_replays_settled_outcomes_and_expires_only_lost_calls() {
+        let store = MemoryRecoveryStore::default();
+        store.set_entries(
+            "turn-1",
+            vec![
+                json!({"type":"user","data":{"content":"goal"}}),
+                json!({"type":"assistant","data":{"tool_calls":[
+                    {"id":"c1","name":"write","arguments":{}},
+                    {"id":"c2","name":"exec","arguments":{}},
+                    {"id":"c3","name":"exec","arguments":{}}
+                ]}}),
+            ],
+        );
+        store.add_settled(
+            "turn-1",
+            json!({"call_id":"c1","name":"write","output":"wrote file","error":""}),
+        );
+        store.add_settled(
+            "turn-1",
+            json!({"call_id":"c3","name":"exec","output":"boom","error":"exit 1"}),
+        );
+        let stream = TraceEventSink::default();
+        close_incomplete_tool_pairs(&store, &stream, "session-1", "turn-1");
+        let results: Vec<Value> = store
+            .entries("turn-1")
+            .into_iter()
+            .filter(|entry| entry["type"] == "tool_result")
+            .map(|entry| entry["data"].clone())
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["output"], "wrote file");
+        assert_eq!(results[0]["presentation"]["status"], "completed");
+        assert_eq!(results[1]["output"], RECOVERY_TOOL_CLOSED_REASON);
+        assert_eq!(results[2]["output"], "boom");
+        assert_eq!(results[2]["presentation"]["error"], "exit 1");
+        let kinds: Vec<String> = stream
+            .events()
+            .iter()
+            .map(|event| event["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(kinds, vec!["tool.completed", "tool.error", "tool.error"]);
+
+        close_incomplete_tool_pairs(&store, &stream, "session-1", "turn-1");
+        assert_eq!(store.entries("turn-1").len(), 5, "closing is idempotent");
     }
 
     struct FailingResume;

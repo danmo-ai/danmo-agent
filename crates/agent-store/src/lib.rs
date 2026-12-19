@@ -740,13 +740,21 @@ impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
             .map(|entry| serde_json::json!({"type":entry.kind,"data":entry.data}))
             .collect()
     }
+    fn settled_tool_results(&self, turn_id: &str) -> Vec<Value> {
+        SqliteRunStore::settled_tool_results(self, turn_id).unwrap_or_else(|error| {
+            tracing::error!(%error, "load settled tool results for recovery");
+            vec![]
+        })
+    }
     fn append(&self, turn_id: &str, kind: &str, mut data: Value) {
         if kind == "tool_result" {
-            let error = data["output"].as_str().unwrap_or("process restarted");
-            data["presentation"] = serde_json::json!({
-                "status":"error",
-                "error":error,
-            });
+            if !data["presentation"].is_object() {
+                let error = data["output"].as_str().unwrap_or("process restarted");
+                data["presentation"] = serde_json::json!({
+                    "status":"error",
+                    "error":error,
+                });
+            }
             let call_id = data["call_id"].as_str().unwrap_or_default().to_owned();
             if let Ok(entries) = self.journal(turn_id, 0) {
                 if let Some(input) = entries.iter().rev().find_map(|entry| {
