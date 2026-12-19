@@ -1021,6 +1021,26 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_while_holding_the_connection_does_not_brick_the_store() {
+        let store = SqliteRunStore::in_memory().unwrap();
+        store.create_run(&run("cmd-poison")).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut conn = store.conn();
+            let tx = conn.transaction().unwrap();
+            tx.execute("DELETE FROM runs", []).unwrap();
+            panic!("writer crashed mid-transaction");
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(store.list_runs().unwrap().len(), 1);
+        store
+            .create_run(&RunRecord {
+                id: "run-2".into(),
+                ..run("cmd-after")
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn startup_adds_provider_snapshot_to_v1_database() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agent.db");

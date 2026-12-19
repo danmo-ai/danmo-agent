@@ -339,7 +339,7 @@ impl EmbeddedAgent {
         self.inner.executing.insert(record.id.clone());
         let agent = self.clone();
         let task_record = record.clone();
-        tokio::spawn(async move {
+        self.spawn_supervised(record.id.clone(), async move {
             agent
                 .execute(
                     task_record,
@@ -692,7 +692,7 @@ impl EmbeddedAgent {
         self.inner.executing.insert(run_id.into());
         let agent = self.clone();
         let task_record = record.clone();
-        tokio::spawn(async move {
+        self.spawn_supervised(run_id.to_string(), async move {
             agent
                 .execute_resume(
                     task_record,
@@ -1129,6 +1129,65 @@ impl EmbeddedAgent {
         self.finish_execution(run_id, outcome, errors);
     }
 
+    /// A panic inside the loop must still end the run; otherwise the result
+    /// never lands and waiters hang until the next process restart.
+    fn spawn_supervised(
+        &self,
+        run_id: String,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let supervisor = self.clone();
+        let handle = tokio::spawn(task);
+        tokio::spawn(async move {
+            let Err(error) = handle.await else {
+                return;
+            };
+            let message = if error.is_panic() {
+                let panic = error.into_panic();
+                let detail = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|value| value.to_string()))
+                    .unwrap_or_else(|| "unknown panic".into());
+                format!("agent loop panicked: {detail}")
+            } else {
+                "agent loop task was aborted".to_string()
+            };
+            tracing::error!(%run_id, %message, "run task ended abnormally");
+            supervisor.fail_abandoned_run(run_id, message);
+        });
+    }
+
+    fn fail_abandoned_run(&self, run_id: String, message: String) {
+        let already_failed = self
+            .inner
+            .store
+            .journal(&run_id, 0)
+            .unwrap_or_default()
+            .iter()
+            .any(|event| event.kind == "turn.failed");
+        if !already_failed {
+            if let Ok(record) = self.inner.store.get(&run_id) {
+                if let Err(error) = self.inner.store.append_ui_event(
+                    &run_id,
+                    "turn.failed",
+                    &serde_json::json!({
+                        "turnId": record.request.external_turn_id,
+                        "status": "failed",
+                        "summary": message,
+                    }),
+                ) {
+                    tracing::error!(%error, %run_id, "failed to record abandoned run");
+                }
+            }
+        }
+        self.finish_execution(
+            run_id,
+            Err(RunError::Tool(message)),
+            Arc::new(Mutex::new(vec![])),
+        );
+    }
+
     fn finish_execution(
         &self,
         run_id: String,
@@ -1498,6 +1557,25 @@ mod tests {
     }
     #[async_trait]
     impl RunProviderFactory for FixedProviderFactory {
+        async fn provider_for(
+            &self,
+            _run: &SubmitRun,
+            _snapshot: Option<&Value>,
+        ) -> Result<ProviderPreparation, AgentError> {
+            Ok(ProviderPreparation {
+                provider: self.provider.clone(),
+                profile: llm_types::ModelProfile::default(),
+                generation: llm_types::GenerationOptions::default(),
+                snapshot: None,
+            })
+        }
+    }
+
+    struct DynProviderFactory {
+        provider: Arc<dyn ChatProvider>,
+    }
+    #[async_trait]
+    impl RunProviderFactory for DynProviderFactory {
         async fn provider_for(
             &self,
             _run: &SubmitRun,
@@ -2858,5 +2936,61 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    struct PanickingProvider;
+    #[async_trait]
+    impl ChatProvider for PanickingProvider {
+        async fn chat(
+            &self,
+            _request: llm_types::ChatRequest,
+            _cancellation: CancellationToken,
+        ) -> Result<llm_types::ChatResponse, RunError> {
+            panic!("provider exploded");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_loop_still_ends_the_run_and_frees_the_session() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(DynProviderFactory {
+                provider: Arc::new(PanickingProvider),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        let request = SubmitRun {
+            command_id: "command-panic".into(),
+            external_session_id: "session-panic".into(),
+            external_turn_id: "turn-1".into(),
+            agent_id: "agent-1".into(),
+            model: agent_core::ModelSelection::new("mock", "mock/model"),
+            goal: "hi".into(),
+            max_steps: 3,
+            ..Default::default()
+        };
+        let accepted = agent.submit(request.clone()).await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agent.wait_result(&accepted.run_id),
+        )
+        .await
+        .expect("wait_result must not hang after a panic")
+        .unwrap();
+        assert_eq!(result.status, "failed");
+        assert!(result.summary.contains("provider exploded"));
+        assert!(store
+            .journal(&accepted.run_id, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "turn.failed"));
+        assert!(agent.inner.active.is_empty());
+        let next = SubmitRun {
+            command_id: "command-panic-2".into(),
+            external_turn_id: "turn-2".into(),
+            ..request
+        };
+        agent.submit(next).await.expect("session reservation released");
     }
 }
