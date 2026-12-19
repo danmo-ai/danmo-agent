@@ -93,7 +93,7 @@ pub struct RunConfig {
     pub max_tool_output_chars: usize,
     pub auto_approve: bool,
     pub interactive_permissions: bool,
-    /// Go-compatible permission preset: discuss, plan, interactive or auto.
+    /// Permission preset: discuss, plan, interactive or auto.
     pub permission_mode: String,
     pub session_grants: SessionGrants,
     pub compaction_enabled: bool,
@@ -998,51 +998,31 @@ impl TurnRunner {
                                 continue;
                             }
                         };
-                        if approval_policy.is_some() {
-                            let mut payload = serde_json::Map::new();
-                            payload.insert("approvalId".into(), json!(id));
-                            payload.insert("callId".into(), json!(call.id));
-                            payload.insert("tool".into(), json!(call.name));
-                            payload.insert("description".into(), json!(description));
-                            payload.insert("reason".into(), json!(reason));
-                            if !domain.is_empty() {
-                                payload.insert("domain".into(), json!(domain));
-                            }
-                            payload.insert("scopeOptions".into(), json!(scope_options));
-                            if let Err(error) = self.stream.publish_checked(
-                                &context.session_id,
-                                &context.turn_id,
-                                "permission.ask",
-                                Value::Object(payload),
-                            ) {
-                                approval.abandon_approval(&id);
-                                slot.content = format!(
-                                    "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
-                                );
-                                slot.err_label = "approval event persist failed".into();
-                                slot.done = true;
-                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                continue;
-                            }
-                        } else {
-                            if let Err(error) = self.stream.publish_checked(
-                                &context.session_id,
-                                &context.turn_id,
-                                "permission.ask",
-                                json!({
-                                    "approvalId":id,"callId":call.id,"tool":call.name,"description":description,
-                                    "reason":reason,"scopeOptions":scope_options,
-                                }),
-                            ) {
-                                approval.abandon_approval(&id);
-                                slot.content = format!(
-                                    "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
-                                );
-                                slot.err_label = "approval event persist failed".into();
-                                slot.done = true;
-                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                continue;
-                            }
+                        let mut payload = json!({
+                            "approvalId": id,
+                            "callId": call.id,
+                            "tool": call.name,
+                            "description": description,
+                            "reason": reason,
+                            "scopeOptions": scope_options,
+                        });
+                        if !domain.is_empty() {
+                            payload["domain"] = json!(domain);
+                        }
+                        if let Err(error) = self.stream.publish_checked(
+                            &context.session_id,
+                            &context.turn_id,
+                            "permission.ask",
+                            payload,
+                        ) {
+                            approval.abandon_approval(&id);
+                            slot.content = format!(
+                                "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
+                            );
+                            slot.err_label = "approval event persist failed".into();
+                            slot.done = true;
+                            slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                            continue;
                         }
                         let wait = approval.wait_approval_outcome(&id, cancellation.clone());
                         let waited = match config.approval_timeout {
