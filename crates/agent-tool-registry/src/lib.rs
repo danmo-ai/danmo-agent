@@ -215,18 +215,28 @@ pub struct GrpcToolHandler {
 impl GrpcToolHandler {
     pub async fn connect(descriptor: ToolDescriptor) -> Result<Self, ToolCatalogError> {
         let channel = if let Some(path) = descriptor.executor_url.strip_prefix("unix://") {
-            let path = path.to_string();
-            tonic::transport::Endpoint::from_static("http://localhost")
-                .connect_with_connector(tower::service_fn(move |_| {
-                    let path = path.clone();
-                    async move {
-                        tokio::net::UnixStream::connect(path)
-                            .await
-                            .map(hyper_util::rt::TokioIo::new)
-                    }
-                }))
-                .await
-                .map_err(|error| ToolCatalogError::Invalid(error.to_string()))?
+            #[cfg(unix)]
+            {
+                let path = path.to_string();
+                tonic::transport::Endpoint::from_static("http://localhost")
+                    .connect_with_connector(tower::service_fn(move |_| {
+                        let path = path.clone();
+                        async move {
+                            tokio::net::UnixStream::connect(path)
+                                .await
+                                .map(hyper_util::rt::TokioIo::new)
+                        }
+                    }))
+                    .await
+                    .map_err(|error| ToolCatalogError::Invalid(error.to_string()))?
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                return Err(ToolCatalogError::Invalid(
+                    "unix:// tool executor URLs are not supported on this platform".into(),
+                ));
+            }
         } else {
             tonic::transport::Channel::from_shared(descriptor.executor_url.clone())
                 .map_err(|error| ToolCatalogError::Invalid(error.to_string()))?
@@ -381,6 +391,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn grpc_tool_executor_over_uds() {
         let dir = tempfile::tempdir().unwrap();
