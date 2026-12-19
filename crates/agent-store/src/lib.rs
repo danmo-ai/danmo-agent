@@ -28,6 +28,12 @@ pub enum StoreError {
 
 const TOOL_SETTLED: &str = "tool.settled";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunWaiting {
+    Approval { approval_id: String },
+    Input { call_id: String },
+}
+
 /// Execution ownership of a run. A live lease means some process is still
 /// driving the run, so startup recovery must leave it alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,7 +172,10 @@ impl SqliteRunStore {
         };
         for (column, ddl) in [
             ("owner_id", "ALTER TABLE runs ADD COLUMN owner_id TEXT"),
-            ("lease_until", "ALTER TABLE runs ADD COLUMN lease_until INTEGER"),
+            (
+                "lease_until",
+                "ALTER TABLE runs ADD COLUMN lease_until INTEGER",
+            ),
             (
                 "attempt",
                 "ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
@@ -447,6 +456,44 @@ impl SqliteRunStore {
             parse_json_column(0, &payload)
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// What an unfinished run is blocked on, derived from its journal: the
+    /// oldest approval without a decision, else the oldest unanswered ask_user.
+    pub fn waiting_for(&self, run_id: &str) -> Result<Option<RunWaiting>, StoreError> {
+        let events = self.journal(run_id, 0)?;
+        let mut closed_approvals = std::collections::BTreeSet::new();
+        let mut closed_calls = std::collections::BTreeSet::new();
+        for event in &events {
+            match event.kind.as_str() {
+                "permission.decided" => {
+                    if let Some(id) = event.payload["approvalId"].as_str() {
+                        closed_approvals.insert(id.to_owned());
+                    }
+                }
+                "tool_result" | "ask_user.expired" => {
+                    for key in ["call_id", "callId"] {
+                        if let Some(id) = event.payload[key].as_str() {
+                            closed_calls.insert(id.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let open = |kind: &str, key: &str, closed: &std::collections::BTreeSet<String>| {
+            events
+                .iter()
+                .filter(|event| event.kind == kind)
+                .filter_map(|event| event.payload[key].as_str())
+                .find(|id| !id.is_empty() && !closed.contains(*id))
+                .map(str::to_owned)
+        };
+        if let Some(approval_id) = open("permission.ask", "approvalId", &closed_approvals) {
+            return Ok(Some(RunWaiting::Approval { approval_id }));
+        }
+        Ok(open("ask_user.pending", "callId", &closed_calls)
+            .map(|call_id| RunWaiting::Input { call_id }))
     }
 
     pub fn accept_run(
@@ -841,8 +888,47 @@ impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
             tracing::error!(%error, "update recovered run status");
         }
     }
+    /// Approvals are journal facts here: a `permission.ask` whose approvalId
+    /// never got a `permission.decided` was still waiting when the run died.
     fn pending_approvals(&self) -> Vec<agent_runtime::recovery::ApprovalRecord> {
-        vec![]
+        let runs = self.running().unwrap_or_else(|error| {
+            tracing::error!(%error, "load running runs for approval recovery");
+            vec![]
+        });
+        let mut pending = Vec::new();
+        for run in runs {
+            let Ok(events) = self.journal(&run.id, 0) else {
+                continue;
+            };
+            let decided: std::collections::BTreeSet<&str> = events
+                .iter()
+                .filter(|event| event.kind == "permission.decided")
+                .filter_map(|event| event.payload["approvalId"].as_str())
+                .collect();
+            let session_id = if run.request.external_session_id.is_empty() {
+                run.id.clone()
+            } else {
+                run.request.external_session_id.clone()
+            };
+            for event in &events {
+                if event.kind != "permission.ask" {
+                    continue;
+                }
+                let Some(id) = event.payload["approvalId"].as_str() else {
+                    continue;
+                };
+                if id.is_empty() || decided.contains(id) {
+                    continue;
+                }
+                pending.push(agent_runtime::recovery::ApprovalRecord {
+                    id: id.to_owned(),
+                    session_id: session_id.clone(),
+                    turn_id: run.id.clone(),
+                    status: "pending".into(),
+                });
+            }
+        }
+        pending
     }
     fn update_approval_status(&self, _id: &str, _status: &str) {}
     fn turn_log_goal(&self, turn_id: &str) -> Option<String> {
@@ -1141,6 +1227,57 @@ mod tests {
                 ..run("cmd-after")
             })
             .unwrap();
+    }
+
+    #[test]
+    fn journal_tells_what_a_run_waits_on_and_which_approvals_are_orphaned() {
+        use agent_runtime::recovery::RecoveryStore;
+        let store = SqliteRunStore::in_memory().unwrap();
+        store.create_run(&run("cmd-wait")).unwrap();
+        store.set_status("run-1", "running").unwrap();
+        assert_eq!(store.waiting_for("run-1").unwrap(), None);
+        store
+            .append_ui_event("run-1", "permission.ask", &json!({"approvalId":"a1"}))
+            .unwrap();
+        store
+            .append_ui_event("run-1", "permission.ask", &json!({"approvalId":"a2"}))
+            .unwrap();
+        store
+            .append_ui_event("run-1", "permission.decided", &json!({"approvalId":"a1"}))
+            .unwrap();
+        assert_eq!(
+            store.waiting_for("run-1").unwrap(),
+            Some(RunWaiting::Approval {
+                approval_id: "a2".into()
+            })
+        );
+        let orphaned = store.pending_approvals();
+        assert_eq!(orphaned.len(), 1);
+        assert_eq!(
+            (orphaned[0].id.as_str(), orphaned[0].turn_id.as_str()),
+            ("a2", "run-1")
+        );
+        store
+            .append_ui_event("run-1", "permission.decided", &json!({"approvalId":"a2"}))
+            .unwrap();
+        store
+            .append_ui_event("run-1", "ask_user.pending", &json!({"callId":"ask-1"}))
+            .unwrap();
+        assert!(store.pending_approvals().is_empty());
+        assert_eq!(
+            store.waiting_for("run-1").unwrap(),
+            Some(RunWaiting::Input {
+                call_id: "ask-1".into()
+            })
+        );
+        store
+            .append_visible_model(
+                "run-1",
+                "tool_result",
+                &json!({"call_id":"ask-1","output":"yes"}),
+            )
+            .unwrap();
+        assert_eq!(store.waiting_for("run-1").unwrap(), None);
     }
 
     #[test]

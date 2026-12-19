@@ -595,6 +595,14 @@ pub fn close_incomplete_tool_pairs(
                 payload["input"] = info.input.clone();
             }
             stream.publish(session_id, turn_id, "tool.error", payload);
+            if name == "ask_user" {
+                stream.publish(
+                    session_id,
+                    turn_id,
+                    "ask_user.expired",
+                    json!({"callId":call_id,"reason":RECOVERY_TOOL_CLOSED_REASON}),
+                );
+            }
             state.terminal.insert(call_id.clone());
         }
         let meta = state.delegates.get(&call_id).cloned();

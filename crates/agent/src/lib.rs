@@ -452,6 +452,10 @@ impl EmbeddedAgent {
     ) -> Result<(), AgentError> {
         self.record_host_fact(run_id, "delegate.completed", payload)
     }
+    /// Whether the run is blocked on an approval decision or an ask_user answer.
+    pub fn waiting_for(&self, run_id: &str) -> Result<Option<agent_store::RunWaiting>, AgentError> {
+        Ok(self.inner.store.waiting_for(run_id)?)
+    }
     pub fn journal(&self, run_id: &str, after: u64) -> Result<Vec<JournalEntry>, AgentError> {
         self.get(run_id)?;
         Ok(self.inner.store.journal(run_id, after)?)
@@ -1191,10 +1195,10 @@ impl EmbeddedAgent {
     }
 
     fn claim(&self, run_id: &str) -> Result<agent_store::RunLease, AgentError> {
-        let claimed = self
-            .inner
-            .store
-            .claim_run(run_id, &self.inner.owner_id, self.lease_deadline());
+        let claimed =
+            self.inner
+                .store
+                .claim_run(run_id, &self.inner.owner_id, self.lease_deadline());
         if claimed.is_err() {
             self.inner.active.remove(run_id);
             self.inner.executing.remove(run_id);
@@ -3129,7 +3133,10 @@ mod tests {
             external_turn_id: "turn-2".into(),
             ..request
         };
-        agent.submit(next).await.expect("session reservation released");
+        agent
+            .submit(next)
+            .await
+            .expect("session reservation released");
     }
 
     fn crashed_run(store: &SqliteRunStore, id: &str, owner: &str, lease_until: u64, attempts: u32) {
@@ -3147,7 +3154,13 @@ mod tests {
         let store = Arc::new(SqliteRunStore::in_memory().unwrap());
         let now = agent_store::now_millis();
         crashed_run(&store, "run-live", "other-process", now + 60_000, 1);
-        crashed_run(&store, "run-dead", "other-process", now.saturating_sub(1), 1);
+        crashed_run(
+            &store,
+            "run-dead",
+            "other-process",
+            now.saturating_sub(1),
+            1,
+        );
         let agent = EmbeddedAgent::new(
             store.clone(),
             Arc::new(FixedProviderFactory {
@@ -3190,5 +3203,55 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| event.kind == "turn.failed"));
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_approvals_and_expires_questions_left_open_by_a_crash() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-waiting", "dead-process", 1, 1);
+        store
+            .append_visible_model(
+                "run-waiting",
+                "assistant",
+                &json!({"content":"","tool_calls":[
+                    {"id":"ask-1","type":"function","function":{"name":"ask_user","arguments":"{}"}}
+                ]}),
+            )
+            .unwrap();
+        store
+            .append_ui_event(
+                "run-waiting",
+                "permission.ask",
+                &json!({"approvalId":"approval-1"}),
+            )
+            .unwrap();
+        store
+            .append_ui_event(
+                "run-waiting",
+                "ask_user.pending",
+                &json!({"callId":"ask-1"}),
+            )
+            .unwrap();
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::with_responses(vec![
+                    TraceChatProvider::text("resumed"),
+                ])),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        agent.recover_running().await.unwrap();
+        agent.wait_result("run-waiting").await.unwrap();
+        let journal = store.journal("run-waiting", 0).unwrap();
+        assert!(journal.iter().any(|event| {
+            event.kind == "permission.decided"
+                && event.payload["approvalId"] == "approval-1"
+                && event.payload["approved"] == false
+        }));
+        assert!(journal
+            .iter()
+            .any(|event| event.kind == "ask_user.expired" && event.payload["callId"] == "ask-1"));
+        assert_eq!(agent.waiting_for("run-waiting").unwrap(), None);
     }
 }

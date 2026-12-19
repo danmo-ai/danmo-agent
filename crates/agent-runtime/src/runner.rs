@@ -370,7 +370,13 @@ pub trait TurnLog: Send + Sync {
     }
     /// Durably records a finished tool before its in-order commit so a crash
     /// mid-batch can replay the real outcome instead of reporting it as lost.
-    fn settle(&self, _call_id: &str, _name: &str, _output: &str, _error: &str) -> Result<(), RunError> {
+    fn settle(
+        &self,
+        _call_id: &str,
+        _name: &str,
+        _output: &str,
+        _error: &str,
+    ) -> Result<(), RunError> {
         Ok(())
     }
 }
@@ -446,7 +452,8 @@ impl TurnRunner {
             let last_step = step == max_steps;
             if last_step {
                 context.messages.push(Message::user(MAX_STEPS_PROMPT));
-                self.log.append("user", json!({"content":MAX_STEPS_PROMPT}))?;
+                self.log
+                    .append("user", json!({"content":MAX_STEPS_PROMPT}))?;
             }
             est_sent_tokens = estimate_turn_tokens(&context.messages);
             self.stream.publish(
@@ -903,11 +910,30 @@ impl TurnRunner {
                                 continue;
                             }
                         }
-                        match approval
-                            .wait_approval_outcome(&id, cancellation.clone())
-                            .await
-                        {
-                            Ok(outcome) if outcome.approved => {
+                        let wait = approval.wait_approval_outcome(&id, cancellation.clone());
+                        let waited = match config.approval_timeout {
+                            Some(limit) => tokio::time::timeout(limit, wait).await.ok(),
+                            None => Some(wait.await),
+                        };
+                        match waited {
+                            None => {
+                                approval.abandon_approval(&id);
+                                self.stream.publish(
+                                    &context.session_id,
+                                    &context.turn_id,
+                                    "permission.decided",
+                                    json!({"approvalId":id,"approved":false,"scope":"once","reason":"timeout"}),
+                                );
+                                slot.content =
+                                    "Approval timed out without a decision; the tool was not run."
+                                        .into();
+                                slot.content.push_str(TOOL_ERROR_HINT);
+                                slot.err_label = "approval timeout".into();
+                                slot.done = true;
+                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                continue;
+                            }
+                            Some(Ok(outcome)) if outcome.approved => {
                                 approved_via_gate = true;
                                 approved_scope = if outcome.scope.is_empty() {
                                     "once".into()
@@ -920,7 +946,7 @@ impl TurnRunner {
                                     }
                                 }
                             }
-                            Ok(_) => {
+                            Some(Ok(_)) => {
                                 slot.content = "User rejected this tool call. Do not retry the same command; choose a safer alternative or ask the user.".into();
                                 slot.content.push_str(TOOL_ERROR_HINT);
                                 slot.err_label = "approval rejected".into();
@@ -928,7 +954,7 @@ impl TurnRunner {
                                 slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
                                 continue;
                             }
-                            Err(error) => {
+                            Some(Err(error)) => {
                                 if cancellation.is_cancelled()
                                     || matches!(error, RunError::Cancelled)
                                 {
@@ -1065,9 +1091,11 @@ impl TurnRunner {
         tool_context.approved_domain = slot.approved_domain.clone();
         tool_context.approval_scope = slot.approval_scope.clone();
         let waits_on_person = handler.classification().kind == agent_core::ToolKind::Interaction;
-        let timeout = handler
-            .timeout()
-            .or(if waits_on_person { None } else { config.tool_timeout });
+        let timeout = handler.timeout().or(if waits_on_person {
+            None
+        } else {
+            config.tool_timeout
+        });
         let tool_cancellation = cancellation.child_token();
         let started = std::time::Instant::now();
         let span = tracing::info_span!(
@@ -1098,10 +1126,12 @@ impl TurnRunner {
             tracing::debug!(duration_ms, error = %slot.err_label, "tool finished");
         });
         if slot.done && slot.err_label != "cancelled" {
-            if let Err(error) =
-                self.log
-                    .settle(&slot.call.id, &slot.call.name, &slot.content, &slot.err_label)
-            {
+            if let Err(error) = self.log.settle(
+                &slot.call.id,
+                &slot.call.name,
+                &slot.content,
+                &slot.err_label,
+            ) {
                 tracing::warn!(%error, call_id = %slot.call.id, "failed to settle tool result");
             }
         }

@@ -992,6 +992,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_timeout_rejects_the_call_instead_of_waiting_forever() {
+        let approval = Arc::new(ControlledApprovalHandler {
+            waiting: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            approved: true,
+            abandoned: 0.into(),
+        });
+        let stream = Arc::new(TraceEventSink::default());
+        let mut registry = crate::ToolRegistry::default();
+        registry.register(Arc::new(TraceToolHandler {
+            name: "risky_tool".into(),
+            high_risk: true,
+            ..TraceToolHandler::new("risky_tool")
+        }));
+        let runner = crate::TurnRunner {
+            provider: Arc::new(TraceChatProvider::with_responses(vec![
+                TraceChatProvider::tool_call("risky-id", "risky_tool"),
+                TraceChatProvider::text("gave up"),
+            ])),
+            stream: stream.clone(),
+            log: Arc::new(TraceTurnLog::default()),
+            registry,
+            approval: Some(approval.clone()),
+            observer: None,
+        };
+        let report = runner
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    max_steps: 5,
+                    interactive_permissions: true,
+                    approval_timeout: Some(std::time::Duration::from_millis(20)),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status, "done");
+        assert_eq!(
+            approval.abandoned.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let events = stream.events();
+        assert!(events.iter().any(|event| {
+            event["type"] == "permission.decided"
+                && event["payload"]["approved"] == false
+                && event["payload"]["reason"] == "timeout"
+        }));
+        assert!(events.iter().any(|event| {
+            event["type"] == "tool.error" && event["payload"]["name"] == "risky_tool"
+        }));
+        assert!(!events
+            .iter()
+            .any(|event| event["type"] == "tool.completed"
+                && event["payload"]["name"] == "risky_tool"));
+    }
+
+    #[tokio::test]
     async fn approval_wait_pauses_whole_batch_then_executes_in_call_order() {
         let approval = Arc::new(ControlledApprovalHandler {
             waiting: tokio::sync::Notify::new(),
