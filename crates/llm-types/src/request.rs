@@ -170,6 +170,38 @@ pub struct ReasoningConfig {
     pub budget_tokens: Option<u64>,
 }
 
+/// Portable per-run generation controls. Unset fields inherit a model default
+/// or remain provider-decided; in particular, zero is a valid explicit value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GenerationOptions {
+    pub max_output_tokens: Option<u64>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub stop: Option<Vec<String>>,
+    pub reasoning: Option<ReasoningConfig>,
+}
+
+impl GenerationOptions {
+    /// Merge model defaults with explicit per-run values field by field.
+    pub fn with_overrides(&self, overrides: &Self) -> Self {
+        Self {
+            max_output_tokens: overrides.max_output_tokens.or(self.max_output_tokens),
+            temperature: overrides.temperature.or(self.temperature),
+            top_p: overrides.top_p.or(self.top_p),
+            frequency_penalty: overrides.frequency_penalty.or(self.frequency_penalty),
+            presence_penalty: overrides.presence_penalty.or(self.presence_penalty),
+            stop: overrides.stop.clone().or_else(|| self.stop.clone()),
+            reasoning: overrides
+                .reasoning
+                .clone()
+                .or_else(|| self.reasoning.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub messages: Vec<Message>,
@@ -199,4 +231,28 @@ pub struct ChatRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeRequest {
     pub body: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_overrides_preserve_explicit_zero_and_unset_inheritance() {
+        let defaults = GenerationOptions {
+            max_output_tokens: Some(8192),
+            temperature: Some(0.4),
+            top_p: Some(0.8),
+            ..Default::default()
+        };
+        let merged = defaults.with_overrides(&GenerationOptions {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        assert_eq!(merged.max_output_tokens, Some(8192));
+        assert_eq!(merged.temperature, Some(0.0));
+        assert_eq!(merged.top_p, Some(0.8));
+        let inherited = defaults.with_overrides(&GenerationOptions::default());
+        assert_eq!(inherited.temperature, Some(0.4));
+    }
 }

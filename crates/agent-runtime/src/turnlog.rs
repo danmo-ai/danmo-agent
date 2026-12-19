@@ -1,8 +1,10 @@
+use std::collections::{BTreeMap, VecDeque};
+
 use llm_types::{ContentPart, Message, Role, ToolCall};
 use serde_json::{json, Value};
 
 /// Reconstructable turn-log entries after trimming trailing unfinished tool
-/// calls and orphaned tool results, mirroring Go `trimIncompleteTurnEntries`.
+/// calls and orphaned results. Pair ownership is scoped by assistant position.
 pub fn trimmed_turn_entries(all: &[Value]) -> Vec<Value> {
     let mut kept = Vec::new();
     for entry in all {
@@ -33,50 +35,35 @@ pub fn trimmed_turn_entries(all: &[Value]) -> Vec<Value> {
 }
 
 pub fn filter_partial_tool_pairs(entries: Vec<Value>) -> Vec<Value> {
-    let mut have_result = std::collections::BTreeSet::new();
-    for entry in &entries {
-        if entry["type"] != "tool_result" {
-            continue;
-        }
-        let id = string_field(entry.get("data"), "call_id");
-        if !id.is_empty() {
-            have_result.insert(id);
-        }
-    }
+    let mut owned = owned_tool_results(&entries);
     let mut out = Vec::with_capacity(entries.len());
-    let mut kept_call_ids = std::collections::BTreeSet::new();
-    for entry in entries {
-        let typ = entry["type"].as_str().unwrap_or_default().to_string();
-        match typ.as_str() {
+    for (index, entry) in entries.into_iter().enumerate() {
+        match entry["type"].as_str().unwrap_or_default() {
             "assistant" => {
                 let Some(data) = entry.get("data").and_then(Value::as_object) else {
                     out.push(entry);
                     continue;
                 };
-                let raw = data.get("tool_calls");
-                if raw.is_none() || raw.is_some_and(Value::is_null) {
-                    out.push(entry);
-                    continue;
-                }
-                let Some(array) = raw.and_then(Value::as_array) else {
+                let Some(array) = data.get("tool_calls").and_then(Value::as_array) else {
                     out.push(entry);
                     continue;
                 };
-                let mut filtered = Vec::new();
-                for item in array {
-                    let Some(map) = item.as_object() else {
-                        continue;
-                    };
-                    let id = string_field(Some(&Value::Object(map.clone())), "id");
-                    if id.is_empty() || !have_result.contains(&id) {
-                        continue;
-                    }
-                    filtered.push(item.clone());
-                    kept_call_ids.insert(id);
-                }
-                if filtered.len() == array.len() {
+                if array.is_empty() {
                     out.push(entry);
                     continue;
+                }
+                let mut filtered = Vec::new();
+                let mut results = Vec::new();
+                for item in array {
+                    let id = string_field(Some(item), "id");
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let Some(result) = take_owned_result(&mut owned, index, &id) else {
+                        continue;
+                    };
+                    filtered.push(item.clone());
+                    results.push(result);
                 }
                 let content = string_field(entry.get("data"), "content");
                 let reasoning = string_field(entry.get("data"), "reasoning_content");
@@ -99,27 +86,87 @@ pub fn filter_partial_tool_pairs(entries: Vec<Value>) -> Vec<Value> {
                     map.insert("data".into(), Value::Object(copy_data));
                 }
                 out.push(copy);
+                out.extend(results);
             }
             "tool_call" => {
                 let id = string_field(entry.get("data"), "call_id");
-                if id.is_empty() || !have_result.contains(&id) {
+                if id.is_empty() {
                     continue;
                 }
-                kept_call_ids.insert(id);
-                out.push(entry);
+                if let Some(result) = take_owned_result(&mut owned, index, &id) {
+                    out.push(entry);
+                    out.push(result);
+                }
             }
+            "tool_result" => {}
             _ => out.push(entry),
         }
     }
-    out.into_iter()
-        .filter(|entry| {
-            if entry["type"] != "tool_result" {
-                return true;
-            }
+    out
+}
+
+fn call_site_ids(entry: &Value) -> Vec<String> {
+    match entry["type"].as_str().unwrap_or_default() {
+        "assistant" => tool_calls_from_data(entry.get("data"))
+            .into_iter()
+            .map(|call| call.id)
+            .filter(|id| !id.is_empty())
+            .collect(),
+        "tool_call" => {
             let id = string_field(entry.get("data"), "call_id");
-            id.is_empty() || kept_call_ids.contains(&id)
-        })
-        .collect()
+            if id.is_empty() {
+                Vec::new()
+            } else {
+                vec![id]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Own each result by the nearest preceding assistant containing the same call
+/// ID. Position scopes duplicate IDs without requiring provider message UUIDs.
+fn owned_tool_results(entries: &[Value]) -> BTreeMap<usize, BTreeMap<String, VecDeque<Value>>> {
+    let mut sites: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        for id in call_site_ids(entry) {
+            sites.entry(id).or_default().push(index);
+        }
+    }
+    let mut owned: BTreeMap<usize, BTreeMap<String, VecDeque<Value>>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry["type"] != "tool_result" {
+            continue;
+        }
+        let id = string_field(entry.get("data"), "call_id");
+        if id.is_empty() {
+            continue;
+        }
+        let Some(candidates) = sites.get(&id) else {
+            continue;
+        };
+        let owner = candidates
+            .partition_point(|position| *position < index)
+            .checked_sub(1)
+            .map(|position| candidates[position]);
+        if let Some(owner) = owner {
+            owned
+                .entry(owner)
+                .or_default()
+                .entry(id)
+                .or_default()
+                .push_back(entry.clone());
+        }
+    }
+    owned
+}
+
+fn take_owned_result(
+    owned: &mut BTreeMap<usize, BTreeMap<String, VecDeque<Value>>>,
+    owner: usize,
+    id: &str,
+) -> Option<Value> {
+    owned.get_mut(&owner)?.get_mut(id)?.pop_front()
 }
 
 pub fn assistant_has_tool_calls(data: Option<&serde_json::Map<String, Value>>) -> bool {
@@ -147,34 +194,20 @@ pub struct IncompleteToolCall {
     pub input: Value,
 }
 
-/// Mirrors Go `listIncompleteToolCalls`: raw (untrimmed) log invocations that
-/// still lack a matching tool_result.
+/// Returns raw (untrimmed) log invocations whose own assistant lacks a result.
 pub fn list_incomplete_tool_calls(all: &[Value]) -> Vec<IncompleteToolCall> {
-    let mut have_result = std::collections::BTreeSet::new();
-    for entry in all {
-        if entry["type"] != "tool_result" {
-            continue;
-        }
-        let id = string_field(entry.get("data"), "call_id");
-        if !id.is_empty() {
-            have_result.insert(id);
-        }
-    }
+    let mut owned = owned_tool_results(all);
     let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for entry in all {
-        let typ = entry["type"].as_str().unwrap_or_default();
+    for (index, entry) in all.iter().enumerate() {
         let data = entry.get("data");
-        match typ {
+        match entry["type"].as_str().unwrap_or_default() {
             "assistant" => {
                 for call in tool_calls_from_data(data) {
                     if call.id.is_empty()
-                        || have_result.contains(&call.id)
-                        || seen.contains(&call.id)
+                        || take_owned_result(&mut owned, index, &call.id).is_some()
                     {
                         continue;
                     }
-                    seen.insert(call.id.clone());
                     out.push(IncompleteToolCall {
                         call_id: call.id,
                         name: call.name,
@@ -184,10 +217,9 @@ pub fn list_incomplete_tool_calls(all: &[Value]) -> Vec<IncompleteToolCall> {
             }
             "tool_call" => {
                 let id = string_field(data, "call_id");
-                if id.is_empty() || have_result.contains(&id) || seen.contains(&id) {
+                if id.is_empty() || take_owned_result(&mut owned, index, &id).is_some() {
                     continue;
                 }
-                seen.insert(id.clone());
                 let input = data
                     .and_then(|value| value.get("input"))
                     .cloned()
@@ -396,6 +428,96 @@ mod tests {
         assert_eq!(messages[1].role, Role::Assistant);
         assert_eq!(messages[1].tool_calls[0].id, "legacy");
         assert_eq!(messages[2].role, Role::Tool);
+    }
+
+    #[test]
+    fn duplicate_call_ids_are_scoped_to_their_assistant_and_recover_idempotently() {
+        let store = Arc::new(MemoryRecoveryStore::default());
+        store.set_entries(
+            "turn-1",
+            vec![
+                json!({"type":"user","data":{"content":"go"}}),
+                json!({"type":"assistant","data":{"content":"first","tool_calls":[
+                    {"id":"shared","name":"read_file","arguments":{"path":"first"}}
+                ]}}),
+                json!({"type":"tool_result","data":{"call_id":"shared","name":"read_file","output":"first result"}}),
+                json!({"type":"assistant","data":{"content":"second","tool_calls":[
+                    {"id":"shared","name":"read_file","arguments":{"path":"second"}}
+                ]}}),
+            ],
+        );
+        let incomplete = list_incomplete_tool_calls(&store.entries("turn-1"));
+        assert_eq!(incomplete.len(), 1);
+        assert_eq!(incomplete[0].input["path"], "second");
+        let stream = Arc::new(TraceEventSink::default());
+        close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), "session-1", "turn-1");
+        close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), "session-1", "turn-1");
+        let messages = entries_to_messages(&store.entries("turn-1"));
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[1].text_content(), "first");
+        assert_eq!(messages[2].text_content(), "first result");
+        assert_eq!(messages[3].text_content(), "second");
+        assert_eq!(messages[4].text_content(), "expired (process restarted)");
+        assert_eq!(
+            stream
+                .events()
+                .iter()
+                .filter(|event| event["type"] == "tool.error")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn duplicate_ids_inside_one_batch_close_every_invocation() {
+        let store = Arc::new(MemoryRecoveryStore::default());
+        store.set_entries(
+            "turn-1",
+            vec![
+                json!({"type":"user","data":{"content":"go"}}),
+                json!({"type":"assistant","data":{"tool_calls":[
+                    {"id":"shared","name":"read_file","arguments":{"path":"a"}},
+                    {"id":"shared","name":"write","arguments":{"path":"b"}}
+                ]}}),
+            ],
+        );
+        assert_eq!(
+            list_incomplete_tool_calls(&store.entries("turn-1")).len(),
+            2
+        );
+        let stream = Arc::new(TraceEventSink::default());
+        close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), "session-1", "turn-1");
+        let messages = entries_to_messages(&store.entries("turn-1"));
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2].name.as_deref(), Some("read_file"));
+        assert_eq!(messages[3].name.as_deref(), Some("write"));
+        assert!(list_incomplete_tool_calls(&store.entries("turn-1")).is_empty());
+    }
+
+    #[test]
+    fn late_results_reorder_to_their_owner_and_empty_ids_are_dropped() {
+        let entries = vec![
+            json!({"type":"user","data":{"content":"weather"}}),
+            json!({"type":"assistant","data":{"tool_calls":[
+                {"id":"http1","name":"http_request","arguments":{"url":"x"}}
+            ]}}),
+            json!({"type":"tool_result","data":{"call_id":"foreign","name":"delegate_agent","output":"leak"}}),
+            json!({"type":"assistant","data":{"tool_calls":[
+                {"id":"read1","name":"read_file","arguments":{"path":"y"}}
+            ]}}),
+            json!({"type":"tool_result","data":{"call_id":"read1","name":"read_file","output":"file"}}),
+            json!({"type":"assistant","data":{"content":"office done"}}),
+            json!({"type":"tool_result","data":{"call_id":"http1","name":"http_request","output":"weather-json"}}),
+            json!({"type":"tool_result","data":{"call_id":"","name":"read_file","output":"empty"}}),
+            json!({"type":"assistant","data":{"content":"forecast"}}),
+        ];
+        let messages = entries_to_messages(&entries);
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[2].text_content(), "weather-json");
+        assert_eq!(messages[3].tool_calls[0].id, "read1");
+        assert_eq!(messages[4].text_content(), "file");
+        assert_eq!(messages[5].text_content(), "office done");
+        assert_eq!(messages[6].text_content(), "forecast");
     }
 
     #[test]

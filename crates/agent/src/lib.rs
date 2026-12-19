@@ -41,10 +41,16 @@ pub enum AgentError {
     InvalidRun(String),
     #[error("model provider error: {0}")]
     Provider(String),
+    #[error("a run is already active for session {0}")]
+    SessionRunning(String),
+    #[error("session checkpoint changed during compaction: {0}")]
+    CheckpointConflict(String),
 }
 
 pub struct ProviderPreparation {
     pub provider: Arc<dyn ChatProvider>,
+    pub profile: llm_types::ModelProfile,
+    pub generation: llm_types::GenerationOptions,
     pub snapshot: Option<Value>,
 }
 
@@ -115,11 +121,22 @@ impl WeakEmbeddedAgent {
     }
 }
 struct ExecutionPreparation {
+    reservation: Option<SessionReservation>,
     registry: ToolRegistry,
     snapshot: SkillSnapshot,
     skill_tools_active: bool,
     tool_context: ToolContext,
 }
+struct SessionReservation {
+    inner: Arc<Inner>,
+    session_id: String,
+}
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        self.inner.active_sessions.remove(&self.session_id);
+    }
+}
+
 struct Inner {
     store: Arc<SqliteRunStore>,
     providers: Arc<dyn RunProviderFactory>,
@@ -131,6 +148,7 @@ struct Inner {
     tool_observer: RwLock<Option<Arc<dyn agent_runtime::ToolResultObserver>>>,
     config: RwLock<RunConfig>,
     active: DashMap<String, CancellationToken>,
+    active_sessions: dashmap::DashSet<String>,
     executing: dashmap::DashSet<String>,
     notifications: tokio::sync::watch::Sender<u64>,
 }
@@ -162,10 +180,28 @@ impl EmbeddedAgent {
                 tool_observer: RwLock::new(None),
                 config: RwLock::new(config),
                 active: DashMap::new(),
+                active_sessions: dashmap::DashSet::new(),
                 executing: dashmap::DashSet::new(),
                 notifications,
             }),
         }
+    }
+
+    fn reserve_session(
+        &self,
+        request: &SubmitRun,
+    ) -> Result<Option<SessionReservation>, AgentError> {
+        if request.agent_mode == "subagent" {
+            return Ok(None);
+        }
+        let session_id = request.external_session_id.clone();
+        if !self.inner.active_sessions.insert(session_id.clone()) {
+            return Err(AgentError::SessionRunning(session_id));
+        }
+        Ok(Some(SessionReservation {
+            inner: self.inner.clone(),
+            session_id,
+        }))
     }
 
     pub fn run_config(&self) -> RunConfig {
@@ -259,8 +295,11 @@ impl EmbeddedAgent {
             }
             return Ok(accepted(existing));
         }
-        let execution = self.execution_for(&request).await?;
+        let reservation = self.reserve_session(&request)?;
+        let mut execution = self.execution_for(&request).await?;
+        execution.reservation = reservation;
         let preparation = self.inner.providers.provider_for(&request, None).await?;
+        let generation = preparation.generation.with_overrides(&request.generation);
         let now = now_millis();
         let run_id = uuid::Uuid::new_v4().to_string();
         let record = RunRecord {
@@ -268,6 +307,7 @@ impl EmbeddedAgent {
             command_id: request.command_id.clone(),
             request,
             provider_snapshot: preparation.snapshot,
+            model_profile: preparation.profile.clone(),
             status: "accepted".into(),
             result: None,
             created_at: now,
@@ -300,7 +340,14 @@ impl EmbeddedAgent {
         let task_record = record.clone();
         tokio::spawn(async move {
             agent
-                .execute(task_record, preparation.provider, execution, cancellation)
+                .execute(
+                    task_record,
+                    preparation.provider,
+                    preparation.profile,
+                    generation,
+                    execution,
+                    cancellation,
+                )
                 .await;
         });
         Ok(accepted(record))
@@ -314,9 +361,11 @@ impl EmbeddedAgent {
         settings_scope: &str,
     ) -> Result<String, AgentError> {
         let request = SubmitRun {
-            provider_id: provider_id.into(),
-            model_id: model_id.into(),
-            settings_scope: settings_scope.into(),
+            model: agent_core::ModelSelection {
+                provider_config_id: provider_id.into(),
+                model_id: model_id.into(),
+                scope: settings_scope.into(),
+            },
             ..Default::default()
         };
         let preparation = self.inner.providers.provider_for(&request, None).await?;
@@ -591,27 +640,37 @@ impl EmbeddedAgent {
 
     pub async fn resume(&self, run_id: &str) -> Result<RunAccepted, AgentError> {
         let mut record = self.get(run_id)?;
+        if record.request.agent_mode == "subagent" {
+            return Err(AgentError::InvalidRun(
+                "nested runs cannot be resumed independently".into(),
+            ));
+        }
         if self.inner.active.contains_key(run_id) {
             return Ok(accepted(record));
         }
-        if record.result.is_some() {
-            if !matches!(record.status.as_str(), "cancelled" | "failed") {
-                return Ok(accepted(record));
-            }
-            self.inner.store.reopen_run(run_id)?;
-            record = self.get(run_id)?;
+        if record.result.is_some() && !matches!(record.status.as_str(), "cancelled" | "failed") {
+            return Ok(accepted(record));
         }
         if self.inner.store.model_history(run_id)?.is_empty() {
             return Err(AgentError::InvalidRun(
                 "cannot resume a run without persisted turn log entries".into(),
             ));
         }
-        let execution = self.execution_for(&record.request).await?;
+        let reservation = self.reserve_session(&record.request)?;
+        let mut execution = self.execution_for(&record.request).await?;
+        execution.reservation = reservation;
         let preparation = self
             .inner
             .providers
             .provider_for(&record.request, record.provider_snapshot.as_ref())
             .await?;
+        let generation = preparation
+            .generation
+            .with_overrides(&record.request.generation);
+        if record.result.is_some() {
+            self.inner.store.reopen_run(run_id)?;
+            record = self.get(run_id)?;
+        }
         let cancellation = CancellationToken::new();
         self.inner
             .active
@@ -620,7 +679,14 @@ impl EmbeddedAgent {
         let task_record = record.clone();
         tokio::spawn(async move {
             agent
-                .execute_resume(task_record, preparation.provider, execution, cancellation)
+                .execute_resume(
+                    task_record,
+                    preparation.provider,
+                    preparation.profile,
+                    generation,
+                    execution,
+                    cancellation,
+                )
                 .await;
         });
         Ok(accepted(record))
@@ -765,6 +831,7 @@ impl EmbeddedAgent {
             active_skill_tools.retain(|tool_id| registry.contains(tool_id));
         }
         Ok(ExecutionPreparation {
+            reservation: None,
             registry,
             snapshot,
             skill_tools_active: !active_skill_tools.is_empty(),
@@ -790,9 +857,13 @@ impl EmbeddedAgent {
         self,
         record: RunRecord,
         provider: Arc<dyn ChatProvider>,
-        execution: ExecutionPreparation,
+        profile: llm_types::ModelProfile,
+        generation: llm_types::GenerationOptions,
+        mut execution: ExecutionPreparation,
         cancellation: CancellationToken,
     ) {
+        let _reservation = execution.reservation.take();
+        execution.tool_context.model_profile = profile.clone();
         let run_id = record.id.clone();
         self.inner.executing.insert(run_id.clone());
         if let Err(error) = self.inner.store.mark_running(&run_id) {
@@ -829,23 +900,35 @@ impl EmbeddedAgent {
                 .expect("tool observer lock")
                 .clone(),
         };
+        let checkpoint = self
+            .inner
+            .store
+            .checkpoint(&record.request.external_session_id)
+            .unwrap_or(None);
+        let (checkpoint_text, active_todos, file_changes) = match &checkpoint {
+            Some(checkpoint) => (
+                checkpoint.summary.clone(),
+                format_active_todos(&checkpoint.todos),
+                format_file_changes(&checkpoint.file_changes),
+            ),
+            None => (
+                record.request.checkpoint.clone(),
+                format_active_todos(&record.request.checkpoint_todos),
+                format_file_changes(&record.request.checkpoint_file_changes),
+            ),
+        };
         let system = agent_runtime::prompt::build_system_prompt_with_checkpoint_env(
             &record.request.system_prompt,
             &execution.snapshot.skills,
-            &record.request.checkpoint,
-            &format_active_todos(&record.request.checkpoint_todos),
-            &format_file_changes(&record.request.checkpoint_file_changes),
+            &checkpoint_text,
+            &active_todos,
+            &file_changes,
             Some(&record.request.runtime_environment),
         );
         let mut messages = vec![llm_types::Message::new(
             llm_types::Role::System,
             vec![llm_types::ContentPart::text(system)],
         )];
-        let checkpoint = self
-            .inner
-            .store
-            .checkpoint(&record.request.external_session_id)
-            .unwrap_or(None);
         let (history, history_includes_current) =
             match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
                 Ok(history) => history,
@@ -865,7 +948,9 @@ impl EmbeddedAgent {
             session_id: record.request.external_session_id.clone(),
             turn_id: run_id.clone(),
             agent_id: record.request.agent_id.clone(),
-            model: record.request.model_id.clone(),
+            model: record.request.model.model_ref(),
+            profile,
+            generation,
             max_steps: record.request.max_steps,
             messages,
             tools: vec![],
@@ -927,9 +1012,13 @@ impl EmbeddedAgent {
         self,
         record: RunRecord,
         provider: Arc<dyn ChatProvider>,
-        execution: ExecutionPreparation,
+        profile: llm_types::ModelProfile,
+        generation: llm_types::GenerationOptions,
+        mut execution: ExecutionPreparation,
         cancellation: CancellationToken,
     ) {
+        let _reservation = execution.reservation.take();
+        execution.tool_context.model_profile = profile.clone();
         let run_id = record.id.clone();
         self.inner.executing.insert(run_id.clone());
         let errors = Arc::new(Mutex::new(vec![]));
@@ -1003,7 +1092,9 @@ impl EmbeddedAgent {
             &record.request.external_session_id,
             &run_id,
             ResumeSpec {
-                model: record.request.model_id,
+                model: record.request.model.model_ref(),
+                profile,
+                generation,
                 max_steps: record.request.max_steps,
                 tools,
                 turn_context: record.request.context,
@@ -1152,9 +1243,9 @@ fn resolve_context(request: &SubmitRun) -> RunResolveContext {
         agent_id: request.agent_id.clone(),
         agent_mode: request.agent_mode.clone(),
         project_id: request.project_id.clone(),
-        settings_scope: request.settings_scope.clone(),
-        provider_id: request.provider_id.clone(),
-        model_id: request.model_id.clone(),
+        settings_scope: request.model.scope.clone(),
+        provider_id: request.model.provider_config_id.clone(),
+        model_id: request.model.model_id.clone(),
         context: request.context.clone(),
         plan_mode: request.plan_mode,
         turn_path: request.turn_path.clone(),
@@ -1169,9 +1260,9 @@ fn validate_run(request: &SubmitRun) -> Result<(), AgentError> {
     if request.goal.is_empty() {
         return Err(AgentError::InvalidRun("goal is required".into()));
     }
-    if request.provider_id.is_empty() || request.model_id.is_empty() {
+    if request.model.provider_config_id.is_empty() || request.model.model_id.is_empty() {
         return Err(AgentError::InvalidRun(
-            "provider_id and model_id are required".into(),
+            "model.providerConfigId and model.modelId are required".into(),
         ));
     }
     Ok(())
@@ -1234,18 +1325,22 @@ struct StoreEventSink {
     errors: Arc<Mutex<Vec<String>>>,
 }
 impl EventSink for StoreEventSink {
-    fn publish(&self, _session_id: &str, turn_id: &str, kind: &str, mut payload: Value) {
+    fn publish(&self, session_id: &str, turn_id: &str, kind: &str, payload: Value) {
+        let _ = self.publish_checked(session_id, turn_id, kind, payload);
+    }
+    fn publish_checked(
+        &self,
+        _session_id: &str,
+        turn_id: &str,
+        kind: &str,
+        mut payload: Value,
+    ) -> Result<(), RunError> {
         if let Ok(run) = self.store.get(turn_id) {
             if payload["turnId"].as_str() == Some(turn_id) {
                 payload["turnId"] = Value::String(run.request.external_turn_id.clone());
             }
-            if kind == "llm.usage" && !run.request.model_id.is_empty() {
-                let model =
-                    if run.request.model_id.contains('/') || run.request.provider_id.is_empty() {
-                        run.request.model_id.clone()
-                    } else {
-                        format!("{}/{}", run.request.provider_id, run.request.model_id)
-                    };
+            if kind == "llm.usage" && !run.request.model.model_id.is_empty() {
+                let model = run.request.model.model_ref();
                 payload["model"] = Value::String(model);
                 for key in ["cacheReadTokens", "cacheCreationTokens"] {
                     if payload[key].as_u64() == Some(0) {
@@ -1260,15 +1355,19 @@ impl EventSink for StoreEventSink {
             kind,
             "user.message" | "agent.thinking" | "agent.message" | "tool.completed" | "tool.error"
         ) {
-            return;
+            return Ok(());
         }
         match self.store.append_ui_event(turn_id, kind, &payload) {
-            Ok(_) => notify(&self.notifications),
+            Ok(_) => {
+                notify(&self.notifications);
+                Ok(())
+            }
             Err(error) => {
                 self.errors
                     .lock()
                     .expect("run persistence errors")
                     .push(error.to_string());
+                Err(RunError::Tool(error.to_string()))
             }
         }
     }
@@ -1282,17 +1381,27 @@ impl EventSink for StoreEventSink {
                 .push(error.to_string()),
         }
     }
-    fn interaction_pending(&self, _session_id: &str, turn_id: &str, payload: Value) {
+    fn interaction_pending(
+        &self,
+        _session_id: &str,
+        turn_id: &str,
+        payload: Value,
+    ) -> Result<(), RunError> {
         match self
             .store
             .append_ui_event(turn_id, "ask_user.pending", &payload)
         {
-            Ok(_) => notify(&self.notifications),
-            Err(error) => self
-                .errors
-                .lock()
-                .expect("run persistence errors")
-                .push(error.to_string()),
+            Ok(_) => {
+                notify(&self.notifications);
+                Ok(())
+            }
+            Err(error) => {
+                self.errors
+                    .lock()
+                    .expect("run persistence errors")
+                    .push(error.to_string());
+                Err(RunError::Tool(error.to_string()))
+            }
         }
     }
     fn events_since(&self, session_id: &str) -> Vec<Value> {
@@ -1381,6 +1490,8 @@ mod tests {
         ) -> Result<ProviderPreparation, AgentError> {
             Ok(ProviderPreparation {
                 provider: self.provider.clone(),
+                profile: llm_types::ModelProfile::default(),
+                generation: llm_types::GenerationOptions::default(),
                 snapshot: None,
             })
         }
@@ -1482,8 +1593,11 @@ mod tests {
                 external_session_id: "session-1".into(),
                 external_turn_id: "turn-1".into(),
                 agent_id: "agent-1".into(),
-                provider_id: "mock".into(),
-                model_id: "mock/model".into(),
+                model: agent_core::ModelSelection {
+                    provider_config_id: "mock".into(),
+                    model_id: "mock/model".into(),
+                    scope: String::new(),
+                },
                 project_id: "project-1".into(),
                 skill_grants: vec!["alpha".into(), "beta".into()],
                 goal: "use a skill".into(),
@@ -1564,8 +1678,11 @@ mod tests {
                     external_session_id: "session-1".into(),
                     external_turn_id: command_id.into(),
                     agent_id: "agent-1".into(),
-                    provider_id: "mock".into(),
-                    model_id: "mock/model".into(),
+                    model: agent_core::ModelSelection {
+                        provider_config_id: "mock".into(),
+                        model_id: "mock/model".into(),
+                        scope: String::new(),
+                    },
                     goal: "inspect".into(),
                     context: "test-context".into(),
                     plan_mode,
@@ -1630,8 +1747,11 @@ mod tests {
                     external_session_id: "session-1".into(),
                     external_turn_id: "turn-2".into(),
                     agent_id: "agent-1".into(),
-                    provider_id: "mock".into(),
-                    model_id: "mock/model".into(),
+                    model: agent_core::ModelSelection {
+                        provider_config_id: "mock".into(),
+                        model_id: "mock/model".into(),
+                        scope: String::new(),
+                    },
                     goal: "hi".into(),
                     attachments: vec![agent_core::AgentAttachment {
                         mime_type: "image/png".into(),
@@ -1642,6 +1762,7 @@ mod tests {
                     ..Default::default()
                 },
                 provider_snapshot: None,
+                model_profile: Default::default(),
                 status: "running".into(),
                 result: None,
                 created_at: 1,
@@ -1679,8 +1800,11 @@ mod tests {
             external_session_id: "session-recovery".into(),
             external_turn_id: "external-turn".into(),
             agent_id: "agent-1".into(),
-            provider_id: "mock".into(),
-            model_id: "mock/model".into(),
+            model: agent_core::ModelSelection {
+                provider_config_id: "mock".into(),
+                model_id: "mock/model".into(),
+                scope: String::new(),
+            },
             goal: "hi".into(),
             system_prompt: "persona".into(),
             checkpoint: "checkpoint".into(),
@@ -1701,6 +1825,7 @@ mod tests {
                         ..request.clone()
                     },
                     provider_snapshot: None,
+                    model_profile: Default::default(),
                     status: "running".into(),
                     result: None,
                     created_at: 1,
@@ -1817,8 +1942,11 @@ mod tests {
                 external_session_id: "session-1".into(),
                 external_turn_id: "turn-1".into(),
                 agent_id: "agent-1".into(),
-                provider_id: "mock".into(),
-                model_id: "mock/model".into(),
+                model: agent_core::ModelSelection {
+                    provider_config_id: "mock".into(),
+                    model_id: "mock/model".into(),
+                    scope: String::new(),
+                },
                 goal: "wait".into(),
                 max_steps: 5,
                 tool_grants: vec!["wait".into()],
@@ -1884,8 +2012,11 @@ mod tests {
             external_session_id: "session-1".into(),
             external_turn_id: "turn-1".into(),
             agent_id: "agent-1".into(),
-            provider_id: "mock".into(),
-            model_id: "mock/model".into(),
+            model: agent_core::ModelSelection {
+                provider_config_id: "mock".into(),
+                model_id: "mock/model".into(),
+                scope: String::new(),
+            },
             goal: "hi".into(),
             max_steps: 5,
             tool_grants: vec!["echo".into()],
@@ -1939,8 +2070,11 @@ mod tests {
                     command_id: format!("reasoning-{index}"),
                     external_session_id: "session-reasoning".into(),
                     external_turn_id: format!("turn-{index}"),
-                    provider_id: "mock".into(),
-                    model_id: "mock/model".into(),
+                    model: agent_core::ModelSelection {
+                        provider_config_id: "mock".into(),
+                        model_id: "mock/model".into(),
+                        scope: String::new(),
+                    },
                     goal: goal.into(),
                     ..Default::default()
                 })
@@ -2097,9 +2231,11 @@ mod tests {
                 external_turn_id: "turn-ctx".into(),
                 agent_id: "agent-ctx".into(),
                 agent_mode: "primary".into(),
-                provider_id: "mock".into(),
-                model_id: "model-x".into(),
-                settings_scope: "scope-1".into(),
+                model: agent_core::ModelSelection {
+                    provider_config_id: "mock".into(),
+                    model_id: "model-x".into(),
+                    scope: "scope-1".into(),
+                },
                 project_id: "project-1".into(),
                 context: "turn-context".into(),
                 goal: "capture".into(),
@@ -2168,8 +2304,11 @@ mod tests {
                         external_session_id: "session-1".into(),
                         external_turn_id: turn.into(),
                         agent_id: "agent-1".into(),
-                        provider_id: "mock".into(),
-                        model_id: "mock/model".into(),
+                        model: agent_core::ModelSelection {
+                            provider_config_id: "mock".into(),
+                            model_id: "mock/model".into(),
+                            scope: String::new(),
+                        },
                         goal: if id == "run-1" {
                             "first goal".into()
                         } else {
@@ -2180,6 +2319,7 @@ mod tests {
                         ..Default::default()
                     },
                     provider_snapshot: None,
+                    model_profile: Default::default(),
                     status: status.into(),
                     result,
                     created_at: timestamp,
@@ -2259,6 +2399,323 @@ mod tests {
         assert_eq!(log[3].data["content"], "resumed answer");
     }
 
+    #[tokio::test]
+    async fn parent_session_reservation_rejects_overlap_and_releases_on_finish() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::tool_call("wait-id", "wait"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            Arc::new(SqliteRunStore::in_memory().unwrap()),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        agent
+            .register_tool(
+                ToolDescriptor {
+                    id: "wait".into(),
+                    name: "wait".into(),
+                    description: "Wait locally".into(),
+                    parameters: json!({"type":"object"}),
+                    risk_level: "low".into(),
+                    kind: agent_core::ToolKind::Utility,
+                    access: vec![],
+                    trust: agent_core::ToolTrust::TrustedLocal,
+                    executor_url: "local://wait".into(),
+                    scope: "test".into(),
+                    version: 1,
+                    enabled: true,
+                    source: "external".into(),
+                },
+                Arc::new(TraceToolHandler {
+                    name: "wait".into(),
+                    delay_ms: 5_000,
+                    ..TraceToolHandler::new("wait")
+                }),
+            )
+            .unwrap();
+        let request = SubmitRun {
+            command_id: "reservation-1".into(),
+            external_session_id: "session-reservation".into(),
+            external_turn_id: "turn-1".into(),
+            agent_id: "agent-1".into(),
+            model: agent_core::ModelSelection {
+                provider_config_id: "mock".into(),
+                model_id: "mock/model".into(),
+                scope: String::new(),
+            },
+            goal: "wait".into(),
+            max_steps: 5,
+            tool_grants: vec!["wait".into()],
+            ..Default::default()
+        };
+        let accepted = agent.submit(request.clone()).await.unwrap();
+        for _ in 0..100 {
+            if agent
+                .journal(&accepted.run_id, 0)
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "tool.running")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let blocked = agent
+            .submit(SubmitRun {
+                command_id: "reservation-2".into(),
+                external_turn_id: "turn-2".into(),
+                ..request.clone()
+            })
+            .await;
+        assert!(matches!(
+            blocked,
+            Err(AgentError::SessionRunning(session)) if session == "session-reservation"
+        ));
+        agent.cancel(&accepted.run_id).unwrap();
+        assert_eq!(
+            agent.wait_result(&accepted.run_id).await.unwrap().status,
+            "cancelled"
+        );
+        let next = agent
+            .submit(SubmitRun {
+                command_id: "reservation-3".into(),
+                external_turn_id: "turn-3".into(),
+                goal: "next".into(),
+                ..request
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.wait_result(&next.run_id).await.unwrap().status,
+            "completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_resumes_only_one_parent_per_session() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        for id in ["run-a", "run-b"] {
+            store
+                .create_run(&RunRecord {
+                    id: id.into(),
+                    command_id: id.into(),
+                    request: SubmitRun {
+                        command_id: id.into(),
+                        external_session_id: "session-recovery-race".into(),
+                        external_turn_id: format!("turn-{id}"),
+                        agent_id: "agent-1".into(),
+                        model: agent_core::ModelSelection {
+                            provider_config_id: "mock".into(),
+                            model_id: "mock/model".into(),
+                            scope: String::new(),
+                        },
+                        goal: "goal".into(),
+                        max_steps: 5,
+                        ..Default::default()
+                    },
+                    provider_snapshot: None,
+                    model_profile: Default::default(),
+                    status: "running".into(),
+                    result: None,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            store
+                .append_model(id, "user", &json!({"content":"goal"}))
+                .unwrap();
+        }
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("resumed"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            store,
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert_eq!(agent.recover_running().await.unwrap(), 2);
+        assert_eq!(
+            agent.wait_result("run-b").await.unwrap().status,
+            "completed"
+        );
+        assert_eq!(agent.wait_result("run-a").await.unwrap().status, "failed");
+        assert_eq!(provider.exchanges().len(), 1);
+        assert!(agent.running().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_recovery_closes_duplicate_id_in_latest_assistant() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        store
+            .create_run(&RunRecord {
+                id: "run-duplicate".into(),
+                command_id: "duplicate-command".into(),
+                request: SubmitRun {
+                    command_id: "duplicate-command".into(),
+                    external_session_id: "session-duplicate".into(),
+                    external_turn_id: "turn-duplicate".into(),
+                    agent_id: "agent-1".into(),
+                    model: agent_core::ModelSelection {
+                        provider_config_id: "mock".into(),
+                        model_id: "mock/model".into(),
+                        scope: String::new(),
+                    },
+                    goal: "goal".into(),
+                    max_steps: 5,
+                    ..Default::default()
+                },
+                provider_snapshot: None,
+                model_profile: Default::default(),
+                status: "running".into(),
+                result: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .append_model("run-duplicate", "user", &json!({"content":"goal"}))
+            .unwrap();
+        store
+            .append_model(
+                "run-duplicate",
+                "assistant",
+                &json!({"content":"first","tool_calls":[{"id":"shared","name":"echo","arguments":{"value":1}}]}),
+            )
+            .unwrap();
+        store
+            .append_model(
+                "run-duplicate",
+                "tool_result",
+                &json!({"call_id":"shared","name":"echo","output":"first result"}),
+            )
+            .unwrap();
+        store
+            .append_model(
+                "run-duplicate",
+                "assistant",
+                &json!({"content":"second","tool_calls":[{"id":"shared","name":"echo","arguments":{"value":2}}]}),
+            )
+            .unwrap();
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("resumed"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert_eq!(agent.recover_running().await.unwrap(), 1);
+        assert_eq!(
+            agent.wait_result("run-duplicate").await.unwrap().status,
+            "completed"
+        );
+        let history = store.model_history("run-duplicate").unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|entry| entry.kind == "tool_result")
+                .count(),
+            2
+        );
+        let request = provider.exchanges()[0].request.to_string();
+        assert!(request.contains("first result"));
+        assert!(request.contains("expired (process restarted)"));
+        assert!(request.contains("second"));
+    }
+
+    #[tokio::test]
+    async fn submit_uses_one_persisted_checkpoint_for_prompt_and_history() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("first answer"),
+            TraceChatProvider::text("second answer"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            Arc::new(SqliteRunStore::in_memory().unwrap()),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        let first = agent
+            .submit(SubmitRun {
+                command_id: "checkpoint-first".into(),
+                external_session_id: "session-checkpoint".into(),
+                external_turn_id: "turn-1".into(),
+                agent_id: "agent-1".into(),
+                model: agent_core::ModelSelection {
+                    provider_config_id: "mock".into(),
+                    model_id: "mock/model".into(),
+                    scope: String::new(),
+                },
+                goal: "first goal".into(),
+                max_steps: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        agent.wait_result(&first.run_id).await.unwrap();
+        agent
+            .save_checkpoint(
+                &first.run_id,
+                AgentCheckpoint {
+                    session_id: "session-checkpoint".into(),
+                    turn_id: "turn-1".into(),
+                    summary: "stored summary".into(),
+                    todos: vec![json!({"content":"next","status":"pending"})],
+                    file_changes: vec![json!({"path":"a.rs","op":"update"})],
+                    turn_count: 1,
+                    retain_from_turn_id: "turn-1".into(),
+                    retain_skip_messages: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let second = agent
+            .submit(SubmitRun {
+                command_id: "checkpoint-second".into(),
+                external_session_id: "session-checkpoint".into(),
+                external_turn_id: "turn-2".into(),
+                agent_id: "agent-1".into(),
+                model: agent_core::ModelSelection {
+                    provider_config_id: "mock".into(),
+                    model_id: "mock/model".into(),
+                    scope: String::new(),
+                },
+                goal: "second goal".into(),
+                max_steps: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        agent.wait_result(&second.run_id).await.unwrap();
+        let exchange = &provider.exchanges()[1];
+        let system = exchange.request["Messages"][0]["Content"].as_str().unwrap();
+        assert!(system.contains("stored summary"));
+        assert!(system.contains("next"));
+        assert!(system.contains("a.rs"));
+        let contents = exchange.request["Messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["Content"].as_str())
+            .collect::<Vec<_>>();
+        assert!(!contents.contains(&"first goal"));
+        assert!(contents.contains(&"first answer"));
+        assert_eq!(
+            contents
+                .iter()
+                .filter(|content| **content == "second goal")
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn cancel_eagerly_marks_session_runs_cancelled_and_late_finish_cannot_resurrect() {
         let store = Arc::new(SqliteRunStore::in_memory().unwrap());
@@ -2273,12 +2730,16 @@ mod tests {
                         external_session_id: "session-c".into(),
                         external_turn_id: turn.into(),
                         agent_id: "agent-1".into(),
-                        provider_id: "mock".into(),
-                        model_id: "mock/model".into(),
+                        model: agent_core::ModelSelection {
+                            provider_config_id: "mock".into(),
+                            model_id: "mock/model".into(),
+                            scope: String::new(),
+                        },
                         goal: "goal".into(),
                         ..Default::default()
                     },
                     provider_snapshot: None,
+                    model_profile: Default::default(),
                     status: "running".into(),
                     result: None,
                     created_at: timestamp,

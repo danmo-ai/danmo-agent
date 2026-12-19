@@ -3,15 +3,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{
-    error::{Error, Result},
-    request::Effort,
-};
+use crate::{error::Result, request::Effort};
 
-mod models_dev;
 mod parameters;
 
-pub use models_dev::{ModelsDevV2Adapter, ModelsDevV2Input};
 pub use parameters::{
     ModelParameterSources, NormalizedModelParameters, NormalizedReasoningParameters,
     ParameterSource, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_REASONING_EFFORT,
@@ -181,42 +176,4 @@ pub struct CompatibilityMetadata {
     pub reasoning_field: Option<String>,
     #[serde(default)]
     pub max_tokens_field: Option<String>,
-}
-
-pub(crate) fn required_string(value: &Value, field: &str) -> Result<String> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| Error::InvalidMetadata(format!("missing string field {field}")))
-}
-pub(crate) fn optional_string(value: &Value, field: &str) -> Option<String> {
-    value.get(field).and_then(Value::as_str).map(str::to_string)
-}
-pub(crate) fn object(value: &Value, field: &str) -> JsonMap {
-    value
-        .get(field)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-}
-pub(crate) fn bool_field(value: &Value, field: &str) -> Option<bool> {
-    value.get(field).and_then(Value::as_bool)
-}
-pub(crate) fn u64_field(value: &Value, field: &str) -> Option<u64> {
-    value.get(field).and_then(Value::as_u64)
-}
-
-pub(crate) fn parse_effort(value: &str) -> Option<Effort> {
-    match value {
-        "minimal" => Some(Effort::Minimal),
-        "low" => Some(Effort::Low),
-        "medium" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        "xhigh" => Some(Effort::XHigh),
-        "max" => Some(Effort::Max),
-        "ultra" => Some(Effort::Ultra),
-        _ => None,
-    }
 }

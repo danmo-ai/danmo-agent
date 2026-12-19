@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, VecDeque};
+
 use agent_core::{AgentMessage, ModelHistoryEntry};
 use llm_types::{ContentPart, Message, ReasoningReplay, Role, ToolCall};
 
@@ -97,28 +99,56 @@ pub fn model_history_to_messages(entries: &[ModelHistoryEntry]) -> Vec<AgentMess
     messages
 }
 
-/// Mirrors Go `keepCompleteChatToolPairs`: drop orphaned tool results/calls
-/// and re-emit each surviving result immediately after its assistant.
+/// Drops orphaned results/calls and re-emits each surviving result after its
+/// owning assistant. Repeated IDs are scoped by assistant position.
 pub fn keep_complete_turn_pairs(messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
-    let mut results: std::collections::BTreeMap<String, AgentMessage> =
-        std::collections::BTreeMap::new();
-    for message in &messages {
-        if message.role == "tool" && !message.tool_call_id.is_empty() {
-            results
-                .entry(message.tool_call_id.clone())
-                .or_insert_with(|| message.clone());
+    let mut sites: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != "assistant" {
+            continue;
+        }
+        for call in &message.tool_calls {
+            if !call.id.is_empty() {
+                sites.entry(call.id.clone()).or_default().push(index);
+            }
         }
     }
-    let mut used = std::collections::BTreeSet::new();
+    let mut owned: BTreeMap<usize, BTreeMap<String, VecDeque<AgentMessage>>> = BTreeMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != "tool" || message.tool_call_id.is_empty() {
+            continue;
+        }
+        let Some(candidates) = sites.get(&message.tool_call_id) else {
+            continue;
+        };
+        let owner = candidates
+            .partition_point(|position| *position < index)
+            .checked_sub(1)
+            .map(|position| candidates[position]);
+        if let Some(owner) = owner {
+            owned
+                .entry(owner)
+                .or_default()
+                .entry(message.tool_call_id.clone())
+                .or_default()
+                .push_back(message.clone());
+        }
+    }
     let mut out = Vec::with_capacity(messages.len());
-    for message in messages {
+    for (index, message) in messages.into_iter().enumerate() {
         if message.role == "assistant" && !message.tool_calls.is_empty() {
-            let kept: Vec<agent_core::AgentToolCall> = message
-                .tool_calls
-                .iter()
-                .filter(|call| results.contains_key(&call.id) && !used.contains(&call.id))
-                .cloned()
-                .collect();
+            let mut kept = Vec::new();
+            let mut results = Vec::new();
+            for call in &message.tool_calls {
+                let result = owned
+                    .get_mut(&index)
+                    .and_then(|by_id| by_id.get_mut(&call.id))
+                    .and_then(VecDeque::pop_front);
+                if let Some(result) = result {
+                    kept.push(call.clone());
+                    results.push(result);
+                }
+            }
             if kept.is_empty() {
                 if !message.content.is_empty() || !message.reasoning.is_empty() {
                     let mut copy = message;
@@ -128,17 +158,10 @@ pub fn keep_complete_turn_pairs(messages: Vec<AgentMessage>) -> Vec<AgentMessage
                 continue;
             }
             let mut copy = message;
-            copy.tool_calls = kept.clone();
+            copy.tool_calls = kept;
             out.push(copy);
-            for call in kept {
-                if let Some(result) = results.get(&call.id) {
-                    out.push(result.clone());
-                }
-                used.insert(call.id);
-            }
-        } else if message.role == "tool" {
-            continue;
-        } else {
+            out.extend(results);
+        } else if message.role != "tool" {
             out.push(message);
         }
     }
@@ -193,5 +216,42 @@ fn nonempty(value: &str) -> Option<String> {
         None
     } else {
         Some(value.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_call_ids_keep_results_with_their_own_assistant() {
+        let assistant = |content: &str| AgentMessage {
+            role: "assistant".into(),
+            content: content.into(),
+            tool_calls: vec![agent_core::AgentToolCall {
+                id: "shared".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({}),
+            }],
+            ..Default::default()
+        };
+        let result = |content: &str| AgentMessage {
+            role: "tool".into(),
+            content: content.into(),
+            name: "read_file".into(),
+            tool_call_id: "shared".into(),
+            ..Default::default()
+        };
+        let paired = keep_complete_turn_pairs(vec![
+            assistant("first"),
+            result("first result"),
+            assistant("second"),
+            result("second result"),
+        ]);
+        assert_eq!(paired.len(), 4);
+        assert_eq!(paired[0].content, "first");
+        assert_eq!(paired[1].content, "first result");
+        assert_eq!(paired[2].content, "second");
+        assert_eq!(paired[3].content, "second result");
     }
 }

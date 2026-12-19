@@ -1,12 +1,11 @@
 use llm_client::{
     metadata::{
-        ApiMetadata, Capabilities, MetadataAdapter, Modalities, ModelMetadata, ModelsDevV2Input,
-        ProviderMetadata,
+        ApiMetadata, Capabilities, MetadataAdapter, Modalities, ModelMetadata, ProviderMetadata,
     },
     DialectRegistry, IdentityAdapter, ModelRef, Protocol,
     ProviderMetadata as PublicProviderMetadata, ProviderModelMetadata, ResolveOptions, Resolver,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
 fn modern_model(provider: &str, model: &str, protocol: &str) -> ProviderModelMetadata {
     ProviderModelMetadata {
@@ -45,31 +44,6 @@ fn modern_model(provider: &str, model: &str, protocol: &str) -> ProviderModelMet
             extra: Default::default(),
         },
     }
-}
-
-#[test]
-fn models_dev_v2_is_only_one_metadata_adapter() {
-    let provider = json!({"id":"moonshotai","name":"Moonshot AI","env":["MOONSHOT_API_KEY"]});
-    let model = json!({
-        "id":"kimi-k3", "name":"Kimi K3", "release_date":"2026-01-01",
-        "modalities":{"input":["text"],"output":["text"]},
-        "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["low","high"]}},
-        "api":{"chat-completions":{"base_url":"https://api.moonshot.ai/v1","compatibility":{"reasoning_field":"reasoning_content","max_tokens_field":"max_tokens"}}},
-        "recommended_api":"chat-completions"
-    });
-    let resolved = Resolver::builtin()
-        .resolve(
-            &llm_client::ModelsDevV2Adapter,
-            ModelsDevV2Input::new(provider, model),
-            ResolveOptions::default(),
-        )
-        .unwrap();
-    assert_eq!(resolved.protocol, Protocol::OpenAiChat);
-    assert_eq!(resolved.dialect.as_str(), "openai_chat/kimi_k3");
-    assert_eq!(
-        resolved.dialect_spec.response.reasoning_field.as_deref(),
-        Some("reasoning_content")
-    );
 }
 
 struct WorkRow {

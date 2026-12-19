@@ -1,10 +1,9 @@
 use llm_client::{
     metadata::{
-        ApiMetadata, Capabilities, Modalities, ModelLimit, ModelMetadata, ModelsDevV2Input,
-        ProviderMetadata, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS,
-        DEFAULT_REASONING_EFFORTS,
+        ApiMetadata, Capabilities, Modalities, ModelLimit, ModelMetadata, ProviderMetadata,
+        DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_REASONING_EFFORTS,
     },
-    Effort, ModelsDevV2Adapter, ProviderModelMetadata, ResolveOptions, Resolver,
+    Effort, ProviderModelMetadata, ResolveOptions, Resolver,
 };
 
 fn metadata() -> ProviderModelMetadata {
@@ -118,20 +117,19 @@ fn declared_limits_and_efforts_win_over_defaults() {
 }
 
 #[test]
-fn models_dev_v2_reasoning_default_is_preserved() {
-    let provider = serde_json::json!({"id":"custom","name":"Custom"});
-    let model = serde_json::json!({
-        "id":"modern","name":"Modern","release_date":"2026-01-01",
-        "modalities":{"input":["text"],"output":["text"]},
-        "capabilities":{"reasoning":{"supported":true,"toggle":true,"effort":["low","high"],"default":{"type":"effort","value":"low"}}},
-        "api":{"chat-completions":{"base_url":"http://localhost:8080/v1"}}
-    });
+fn metadata_reasoning_default_is_preserved() {
+    let mut input = metadata();
+    input.model.capabilities.reasoning_options = vec![
+        llm_client::metadata::ReasoningOption::Toggle,
+        llm_client::metadata::ReasoningOption::Effort {
+            values: vec![Some(Effort::Low), Some(Effort::High)],
+        },
+    ];
+    input.model.capabilities.reasoning_default = Some(
+        llm_client::metadata::ReasoningDefault::Effort(Some(Effort::Low)),
+    );
     let resolved = Resolver::builtin()
-        .resolve(
-            &ModelsDevV2Adapter,
-            ModelsDevV2Input::new(provider, model),
-            ResolveOptions::default(),
-        )
+        .resolve_metadata(input, ResolveOptions::default())
         .unwrap();
     assert_eq!(
         resolved.parameters.reasoning.default_effort,

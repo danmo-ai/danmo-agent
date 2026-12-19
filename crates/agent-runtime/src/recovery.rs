@@ -195,6 +195,7 @@ impl RecoveryManager {
             }
         }
         let mut resumed_sessions = BTreeSet::new();
+        let mut recovered_parent_sessions = BTreeSet::new();
         for turn in running {
             if turn.nested {
                 let already_terminal = self
@@ -239,9 +240,16 @@ impl RecoveryManager {
                 self.store.end_turn(&turn.id, "failed");
                 continue;
             }
+            if !recovered_parent_sessions.insert(turn.session_id.clone()) {
+                self.store.update_turn_status(&turn.id, "failed");
+                self.store.create_turn(turn.clone());
+                self.store.end_turn(&turn.id, "failed");
+                continue;
+            }
             if let Some(resume) = &self.resume {
-                resumed_sessions.insert(turn.session_id.clone());
-                if resume.resume(&turn.session_id, &turn.id).await.is_err() {
+                if resume.resume(&turn.session_id, &turn.id).await.is_ok() {
+                    resumed_sessions.insert(turn.session_id.clone());
+                } else {
                     self.store.update_turn_status(&turn.id, "failed");
                     self.store.end_turn(&turn.id, "failed");
                 }
@@ -411,7 +419,7 @@ fn scan_turn_stream_state(
 struct PendingClose {
     name: String,
     input: Value,
-    needs_jsonl: bool,
+    jsonl_calls: Vec<crate::turnlog::IncompleteToolCall>,
 }
 
 pub fn close_incomplete_tool_pairs(
@@ -433,7 +441,7 @@ pub fn close_incomplete_tool_pairs(
                call_id: String,
                name: String,
                input: Value,
-               needs_jsonl: bool| {
+               jsonl_call: Option<crate::turnlog::IncompleteToolCall>| {
         if call_id.is_empty() {
             return;
         }
@@ -447,7 +455,9 @@ pub fn close_incomplete_tool_pairs(
             {
                 existing.input = input;
             }
-            existing.needs_jsonl |= needs_jsonl;
+            if let Some(call) = jsonl_call {
+                existing.jsonl_calls.push(call);
+            }
             return;
         }
         by_id.insert(
@@ -455,7 +465,7 @@ pub fn close_incomplete_tool_pairs(
             PendingClose {
                 name,
                 input,
-                needs_jsonl,
+                jsonl_calls: jsonl_call.into_iter().collect(),
             },
         );
         order.push(call_id);
@@ -464,10 +474,10 @@ pub fn close_incomplete_tool_pairs(
         add(
             &mut order,
             &mut by_id,
-            call.call_id,
-            call.name,
-            call.input,
-            true,
+            call.call_id.clone(),
+            call.name.clone(),
+            call.input.clone(),
+            Some(call),
         );
     }
     for call_id in state.open_from_stream.clone() {
@@ -477,7 +487,7 @@ pub fn close_incomplete_tool_pairs(
             call_id.clone(),
             state.names.get(&call_id).cloned().unwrap_or_default(),
             state.inputs.get(&call_id).cloned().unwrap_or(Value::Null),
-            false,
+            None,
         );
     }
     for (call_id, _) in state.delegates.clone() {
@@ -490,7 +500,7 @@ pub fn close_incomplete_tool_pairs(
             call_id.clone(),
             "delegate_agent".into(),
             state.inputs.get(&call_id).cloned().unwrap_or(Value::Null),
-            false,
+            None,
         );
     }
     if order.is_empty() {
@@ -505,11 +515,16 @@ pub fn close_incomplete_tool_pairs(
         } else {
             info.name.clone()
         };
-        if info.needs_jsonl {
+        for call in info.jsonl_calls {
+            let result_name = if call.name.is_empty() {
+                name.clone()
+            } else {
+                call.name
+            };
             store.append(
                 turn_id,
                 "tool_result",
-                json!({"call_id":call_id,"name":name,"output":RECOVERY_TOOL_CLOSED_REASON}),
+                json!({"call_id":call.call_id,"name":result_name,"output":RECOVERY_TOOL_CLOSED_REASON}),
             );
         }
         if !state.terminal.contains(&call_id) {
@@ -631,6 +646,8 @@ fn settle_recovered_delegate(
 #[derive(Clone)]
 pub struct ResumeSpec {
     pub model: String,
+    pub profile: llm_types::ModelProfile,
+    pub generation: llm_types::GenerationOptions,
     pub max_steps: usize,
     pub tools: Vec<Tool>,
     pub turn_context: String,
@@ -667,6 +684,8 @@ pub async fn resume_turn(
         turn_id,
         ResumeSpec {
             model: "mock/model".into(),
+            profile: llm_types::ModelProfile::default(),
+            generation: llm_types::GenerationOptions::default(),
             max_steps: config.max_steps,
             tools: builtin_tool_schemas(),
             turn_context:
@@ -702,12 +721,17 @@ pub async fn resume_turn_with_spec(
     config: RunConfig,
     cancellation: CancellationToken,
 ) -> Result<RunReport, RunError> {
-    close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), session_id, turn_id);
     let turn = store
         .turns_by_status("")
         .into_iter()
         .find(|turn| turn.id == turn_id)
         .ok_or_else(|| RunError::Tool("turn not found".into()))?;
+    if turn.nested {
+        return Err(RunError::Tool(
+            "nested turns cannot be resumed independently".into(),
+        ));
+    }
+    close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), session_id, turn_id);
     let session = store
         .session(session_id)
         .ok_or_else(|| RunError::Tool("session not found".into()))?;
@@ -788,6 +812,8 @@ pub async fn resume_turn_with_spec(
         turn_id: turn_id.into(),
         agent_id: turn.agent_id.clone(),
         model: spec.model,
+        profile: spec.profile,
+        generation: spec.generation,
         max_steps: spec.max_steps,
         messages,
         tools: spec.tools,
@@ -959,6 +985,46 @@ mod tests {
         );
     }
 
+    struct FailingResume;
+    #[async_trait::async_trait]
+    impl ResumeHandler for FailingResume {
+        async fn resume(&self, _session_id: &str, _turn_id: &str) -> Result<(), RunError> {
+            Err(RunError::Tool("resume setup failed".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_resume_start_reconciles_session_to_failed() {
+        let store = Arc::new(MemoryRecoveryStore::default());
+        store.add_session(SessionRecord {
+            id: "session-1".into(),
+            content: "goal".into(),
+            status: "active".into(),
+        });
+        store.add_turn(TurnRecord {
+            id: "turn-1".into(),
+            session_id: "session-1".into(),
+            agent_id: "agent-1".into(),
+            goal: "goal".into(),
+            status: "running".into(),
+            nested: false,
+        });
+        store.set_entries(
+            "turn-1",
+            vec![json!({"type":"user","data":{"content":"goal"}})],
+        );
+        RecoveryManager {
+            store: store.clone(),
+            stream: Arc::new(TraceEventSink::default()),
+            resume: Some(Arc::new(FailingResume)),
+        }
+        .recover_running()
+        .await
+        .unwrap();
+        assert_eq!(store.turns_by_status("")[0].status, "failed");
+        assert_eq!(store.sessions()[0].status, "failed");
+    }
+
     struct StoreTurnLog {
         store: Arc<dyn RecoveryStore>,
         turn_id: String,
@@ -1050,5 +1116,54 @@ mod tests {
             "{:#?}",
             diff(&expected, &trace).differences
         );
+    }
+
+    #[tokio::test]
+    async fn nested_resume_is_rejected_before_publishing_events() {
+        let store = Arc::new(MemoryRecoveryStore::default());
+        store.add_session(SessionRecord {
+            id: "session-1".into(),
+            content: "child".into(),
+            status: "active".into(),
+        });
+        store.add_turn(TurnRecord {
+            id: "child-turn".into(),
+            session_id: "session-1".into(),
+            agent_id: "child-agent".into(),
+            goal: "child".into(),
+            status: "failed".into(),
+            nested: true,
+        });
+        store.set_entries(
+            "child-turn",
+            vec![json!({"type":"user","data":{"content":"child"}})],
+        );
+        let stream = Arc::new(TraceEventSink::default());
+        let runner = TurnRunner {
+            provider: Arc::new(TraceChatProvider::default()),
+            stream: stream.clone(),
+            log: Arc::new(StoreTurnLog {
+                store: store.clone(),
+                turn_id: "child-turn".into(),
+            }),
+            registry: ToolRegistry::default(),
+            approval: None,
+            observer: None,
+        };
+        let error = resume_turn(
+            store,
+            stream.clone(),
+            &runner,
+            "session-1",
+            "child-turn",
+            "system",
+            "",
+            RunConfig::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("nested turns cannot be resumed"));
+        assert!(stream.events().is_empty());
     }
 }

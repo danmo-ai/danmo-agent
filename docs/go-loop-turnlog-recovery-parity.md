@@ -119,16 +119,15 @@ Go 与 Rust 执行后必须逐项一致：
 
 ## 7. 当前迁移状态与切流纪律
 
-当前仅完成/推进模型服务接入：
+模型调用由 Work 在内嵌组合根中注入：
 
 ```text
-Go LLMProvider
-  → agentd gRPC
+danmo-work WorkRunProviderFactory
   → llm-client
   → Provider
 ```
 
-这条链路不修改 Go Loop、Turn Log、恢复、Native 或事件持久化。Go TurnRunner 继续负责 retry，LLM client retry 保持 disabled。
+这条链路不修改 Go Loop、Turn Log、恢复、Native 或事件持久化。外层 Agent/Go TurnRunner 继续负责 retry，LLM client retry 保持 disabled。
 
 **在上述场景全部差分归零前，不得删除 Go Loop，不得把 Rust Loop 设为默认，不得宣称 100%复刻完成。**
 

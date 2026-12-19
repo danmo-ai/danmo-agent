@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -7,8 +7,8 @@ use std::{
 use async_trait::async_trait;
 use futures::FutureExt;
 use llm_types::{
-    ChatRequest, ChatResponse, ContentPart, Message, ReasoningReplay, Role, Tool, ToolCall,
-    ToolChoice,
+    ChatRequest, ChatResponse, ContentPart, GenerationOptions, Message, ModelProfile,
+    ReasoningReplay, Role, Tool, ToolCall, ToolChoice,
 };
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -30,24 +30,6 @@ const TOOL_ERROR_HINT: &str = "\n[Analyze the error above and try a different ap
 const READ_SKILL_PRUNE_MARKER: &str = "[read_skill result truncated by context compaction";
 const READ_SKILL_PRUNE_PLACEHOLDER: &str = "[read_skill result truncated by context compaction — original text omitted. Call read_skill again with the same path if you still need it.]";
 const DEFAULT_MAX_TOOL_OUTPUT_CHARS: usize = 50_000;
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ModelContextLimit {
-    pub model: String,
-    pub context_window: u64,
-    pub max_output_tokens: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ModelGenerationParams {
-    pub model: String,
-    pub max_tokens: Option<u64>,
-    pub temperature: Option<f64>,
-    pub top_p: Option<f64>,
-    pub frequency_penalty: Option<f64>,
-    pub presence_penalty: Option<f64>,
-    pub stop: Option<Vec<String>>,
-}
 
 /// Explicit approvals remembered for the lifetime of an embedded agent.
 ///
@@ -120,8 +102,6 @@ pub struct RunConfig {
     pub keep_recent_tool_steps: usize,
     pub context_window: u64,
     pub max_output_tokens: u64,
-    pub model_limits: Vec<ModelContextLimit>,
-    pub model_generation: Vec<ModelGenerationParams>,
 }
 impl Default for RunConfig {
     fn default() -> Self {
@@ -141,8 +121,6 @@ impl Default for RunConfig {
             keep_recent_tool_steps: 3,
             context_window: 128_000,
             max_output_tokens: 8192,
-            model_limits: Vec::new(),
-            model_generation: Vec::new(),
         }
     }
 }
@@ -153,6 +131,8 @@ pub struct TurnContext {
     pub turn_id: String,
     pub agent_id: String,
     pub model: String,
+    pub profile: ModelProfile,
+    pub generation: GenerationOptions,
     pub max_steps: usize,
     pub messages: Vec<Message>,
     pub tools: Vec<Tool>,
@@ -170,6 +150,8 @@ impl TurnContext {
             turn_id: "turn-1".into(),
             agent_id: "agent-1".into(),
             model: model.into(),
+            profile: ModelProfile::default(),
+            generation: GenerationOptions::default(),
             max_steps: 5,
             messages: vec![Message::user("hi")],
             tools: vec![],
@@ -302,6 +284,7 @@ pub trait ApprovalHandler: Send + Sync {
         approval_id: &str,
         cancellation: CancellationToken,
     ) -> Result<bool, RunError>;
+    fn abandon_approval(&self, _approval_id: &str) {}
     async fn wait_approval_outcome(
         &self,
         approval_id: &str,
@@ -317,6 +300,16 @@ pub trait ApprovalHandler: Send + Sync {
 
 pub trait EventSink: Send + Sync {
     fn publish(&self, session_id: &str, turn_id: &str, typ: &str, payload: Value);
+    fn publish_checked(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        typ: &str,
+        payload: Value,
+    ) -> Result<(), RunError> {
+        self.publish(session_id, turn_id, typ, payload);
+        Ok(())
+    }
     /// Recovery scans persisted stream events for a session. Stores that do not
     /// retain readable events fall back to turn-log-only recovery.
     fn events_since(&self, _session_id: &str) -> Vec<Value> {
@@ -324,7 +317,14 @@ pub trait EventSink: Send + Sync {
     }
     /// Interaction adapters may persist a pending presentation without making
     /// the generic trace stream aware of host-only interaction cards.
-    fn interaction_pending(&self, _session_id: &str, _turn_id: &str, _payload: Value) {}
+    fn interaction_pending(
+        &self,
+        _session_id: &str,
+        _turn_id: &str,
+        _payload: Value,
+    ) -> Result<(), RunError> {
+        Ok(())
+    }
     fn resume_user(&self, session_id: &str, turn_id: &str, payload: Value) {
         self.publish(session_id, turn_id, "user.message", payload);
     }
@@ -404,7 +404,7 @@ impl TurnRunner {
                     &config,
                     last_actual_tokens,
                     est_sent_tokens,
-                    &context.model,
+                    &context.profile,
                 );
             }
             let last_step = step == max_steps;
@@ -433,14 +433,13 @@ impl TurnRunner {
                 },
                 ..Default::default()
             };
-            if let Some(generation) = model_generation(&config, &context.model) {
-                request.max_tokens = generation.max_tokens;
-                request.temperature = generation.temperature;
-                request.top_p = generation.top_p;
-                request.frequency_penalty = generation.frequency_penalty;
-                request.presence_penalty = generation.presence_penalty;
-                request.stop = generation.stop.clone();
-            }
+            request.max_tokens = context.generation.max_output_tokens;
+            request.temperature = context.generation.temperature;
+            request.top_p = context.generation.top_p;
+            request.frequency_penalty = context.generation.frequency_penalty;
+            request.presence_penalty = context.generation.presence_penalty;
+            request.stop = context.generation.stop.clone();
+            request.reasoning = context.generation.reasoning.clone();
             let response = self.provider.chat(request, cancellation.clone()).await;
             let response = match response {
                 Ok(response) => response,
@@ -687,7 +686,7 @@ impl TurnRunner {
         let mut calls = calls.into_iter();
         while let Some(call) = calls.next() {
             if cancellation.is_cancelled() {
-                let _ = self.close_missing_tool_calls(context, &all_calls, &BTreeSet::new());
+                let _ = self.close_missing_tool_calls(context, &all_calls, &mut BTreeMap::new());
                 return Err(RunError::Cancelled);
             }
             let mut slot = ToolSlot::new(call.clone());
@@ -825,17 +824,40 @@ impl TurnRunner {
                                 payload.insert("domain".into(), json!(domain));
                             }
                             payload.insert("scopeOptions".into(), json!(scope_options));
-                            self.stream.publish(
+                            if let Err(error) = self.stream.publish_checked(
                                 &context.session_id,
                                 &context.turn_id,
                                 "permission.ask",
                                 Value::Object(payload),
-                            );
+                            ) {
+                                approval.abandon_approval(&id);
+                                slot.content = format!(
+                                    "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
+                                );
+                                slot.err_label = "approval event persist failed".into();
+                                slot.done = true;
+                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                continue;
+                            }
                         } else {
-                            self.stream.publish(&context.session_id, &context.turn_id, "permission.ask", json!({
-                                "approvalId":id,"callId":call.id,"tool":call.name,"description":description,
-                                "reason":reason,"scopeOptions":scope_options,
-                            }));
+                            if let Err(error) = self.stream.publish_checked(
+                                &context.session_id,
+                                &context.turn_id,
+                                "permission.ask",
+                                json!({
+                                    "approvalId":id,"callId":call.id,"tool":call.name,"description":description,
+                                    "reason":reason,"scopeOptions":scope_options,
+                                }),
+                            ) {
+                                approval.abandon_approval(&id);
+                                slot.content = format!(
+                                    "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
+                                );
+                                slot.err_label = "approval event persist failed".into();
+                                slot.done = true;
+                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                continue;
+                            }
                         }
                         match approval
                             .wait_approval_outcome(&id, cancellation.clone())
@@ -866,6 +888,7 @@ impl TurnRunner {
                                 if cancellation.is_cancelled()
                                     || matches!(error, RunError::Cancelled)
                                 {
+                                    approval.abandon_approval(&id);
                                     slot.content = "cancelled".into();
                                     slot.err_label = "cancelled".into();
                                     slot.done = true;
@@ -877,6 +900,7 @@ impl TurnRunner {
                                     );
                                     return Err(RunError::Cancelled);
                                 }
+                                approval.abandon_approval(&id);
                                 slot.content =
                                     format!("approval wait failed: {error}{TOOL_ERROR_HINT}");
                                 slot.err_label = "approval wait failed".into();
@@ -932,7 +956,11 @@ impl TurnRunner {
                     })
             };
             if execute {
-                self.publish_tool_start(context, slot).await;
+                if let Err(error) = self.publish_tool_start(context, slot).await {
+                    let committed = self.commit_tool_results(context, slots.clone()).await;
+                    let _ = self.close_unfinished_with_messages(context, &all_calls, &committed);
+                    return Err(error);
+                }
                 if let Err(error) = self
                     .execute_tool_slot(context, config, slot, cancellation.clone())
                     .await
@@ -951,7 +979,11 @@ impl TurnRunner {
                     })
             };
             if execute {
-                self.publish_tool_start(context, slot).await;
+                if let Err(error) = self.publish_tool_start(context, slot).await {
+                    let committed = self.commit_tool_results(context, slots.clone()).await;
+                    let _ = self.close_unfinished_with_messages(context, &all_calls, &committed);
+                    return Err(error);
+                }
             }
         }
         let executions: Vec<_> = slots
@@ -1053,7 +1085,7 @@ impl TurnRunner {
         &self,
         context: &TurnContext,
         slot: &Arc<tokio::sync::Mutex<ToolSlot>>,
-    ) {
+    ) -> Result<(), RunError> {
         let slot = slot.lock().await;
         for (typ, status) in [("tool.pending", "pending"), ("tool.running", "running")] {
             let mut payload = json!({"callId":slot.call.id,"name":slot.call.name,"status":status});
@@ -1090,8 +1122,9 @@ impl TurnRunner {
                 payload["formFields"] = fields.clone();
             }
             self.stream
-                .interaction_pending(&context.session_id, &context.turn_id, payload);
+                .interaction_pending(&context.session_id, &context.turn_id, payload)?;
         }
+        Ok(())
     }
 
     async fn commit_tool_results(
@@ -1183,23 +1216,29 @@ impl TurnRunner {
         calls: &[ToolCall],
         completed: &[Message],
     ) -> Vec<Message> {
-        let done: BTreeSet<String> = completed
+        let mut done: BTreeMap<String, usize> = BTreeMap::new();
+        for call_id in completed
             .iter()
-            .filter_map(|message| message.tool_call_id.clone())
-            .collect();
-        self.close_missing_tool_calls(context, calls, &done)
+            .filter_map(|message| message.tool_call_id.as_deref())
+        {
+            *done.entry(call_id.to_owned()).or_default() += 1;
+        }
+        self.close_missing_tool_calls(context, calls, &mut done)
     }
 
     fn close_missing_tool_calls(
         &self,
         context: &TurnContext,
         calls: &[ToolCall],
-        done: &BTreeSet<String>,
+        done: &mut BTreeMap<String, usize>,
     ) -> Vec<Message> {
         let mut messages = vec![];
         for call in calls {
-            if done.contains(&call.id) {
-                continue;
+            if let Some(remaining) = done.get_mut(&call.id) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    continue;
+                }
             }
             let describe = self
                 .registry
@@ -1499,13 +1538,13 @@ fn compact_messages(
     config: &RunConfig,
     last_actual: u64,
     est_sent: u64,
-    model: &str,
+    profile: &ModelProfile,
 ) -> Vec<Message> {
     if messages.len() <= 1 {
         return messages;
     }
     messages = keep_complete_tool_pairs(messages);
-    let high = high_water_tokens(config, model);
+    let high = high_water_tokens(config, profile);
     if high == 0 {
         return messages;
     }
@@ -1537,62 +1576,25 @@ fn compact_messages(
     }
 }
 
-fn model_generation<'a>(config: &'a RunConfig, model: &str) -> Option<&'a ModelGenerationParams> {
-    if model.is_empty() {
-        return None;
-    }
-    let parts: Vec<&str> = model.splitn(3, '/').collect();
-    let bare = if parts.len() >= 2 { parts[1] } else { model };
-    let lower_id = model.to_lowercase();
-    let lower_bare = bare.to_lowercase();
-    config
-        .model_generation
-        .iter()
-        .find(|params| params.model.to_lowercase() == lower_id)
-        .or_else(|| {
-            config
-                .model_generation
-                .iter()
-                .find(|params| params.model.to_lowercase() == lower_bare)
-        })
+fn model_context_limits(config: &RunConfig, profile: &ModelProfile) -> (u64, u64) {
+    let window = if profile.context_window > 0 {
+        profile.context_window
+    } else {
+        config.context_window
+    };
+    let max_out = if profile.max_output_tokens > 0 {
+        profile.max_output_tokens
+    } else {
+        config.max_output_tokens
+    };
+    (window, max_out)
 }
 
-fn model_context_limits(config: &RunConfig, model: &str) -> (u64, u64) {
-    let parts: Vec<&str> = model.splitn(3, '/').collect();
-    let bare = if parts.len() >= 2 { parts[1] } else { model };
-    let lower_id = model.to_lowercase();
-    let lower_bare = bare.to_lowercase();
-    let matched = config
-        .model_limits
-        .iter()
-        .find(|limit| limit.model.to_lowercase() == lower_id)
-        .or_else(|| {
-            config
-                .model_limits
-                .iter()
-                .find(|limit| limit.model.to_lowercase() == lower_bare)
-        });
-    if let Some(limit) = matched {
-        let window = if limit.context_window > 0 {
-            limit.context_window
-        } else {
-            config.context_window
-        };
-        let max_out = if limit.max_output_tokens > 0 {
-            limit.max_output_tokens
-        } else {
-            config.max_output_tokens
-        };
-        return (window, max_out);
-    }
-    (config.context_window, config.max_output_tokens)
-}
-
-fn high_water_tokens(config: &RunConfig, model: &str) -> u64 {
+fn high_water_tokens(config: &RunConfig, profile: &ModelProfile) -> u64 {
     if config.compaction_trigger_ratio <= 0.0 {
         return 0;
     }
-    let (window, max_out) = model_context_limits(config, model);
+    let (window, max_out) = model_context_limits(config, profile);
     if window == 0 {
         return 0;
     }
@@ -1887,29 +1889,56 @@ fn prune_tool_results(
 }
 
 fn keep_complete_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
-    if messages.is_empty() {
-        return messages;
-    }
-    let mut results: BTreeMap<String, Message> = BTreeMap::new();
-    for message in &messages {
-        if message.role == Role::Tool {
-            if let Some(id) = &message.tool_call_id {
-                if !id.is_empty() {
-                    results.entry(id.clone()).or_insert_with(|| message.clone());
-                }
+    let mut sites: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        for call in &message.tool_calls {
+            if !call.id.is_empty() {
+                sites.entry(call.id.clone()).or_default().push(index);
             }
         }
     }
-    let mut used = BTreeSet::new();
+    let mut owned: BTreeMap<usize, BTreeMap<String, VecDeque<Message>>> = BTreeMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Tool {
+            continue;
+        }
+        let Some(id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Some(candidates) = sites.get(id) else {
+            continue;
+        };
+        let owner = candidates
+            .partition_point(|position| *position < index)
+            .checked_sub(1)
+            .map(|position| candidates[position]);
+        if let Some(owner) = owner {
+            owned
+                .entry(owner)
+                .or_default()
+                .entry(id.to_owned())
+                .or_default()
+                .push_back(message.clone());
+        }
+    }
     let mut out = Vec::with_capacity(messages.len());
-    for message in messages {
+    for (index, message) in messages.into_iter().enumerate() {
         if message.role == Role::Assistant && !message.tool_calls.is_empty() {
-            let kept: Vec<ToolCall> = message
-                .tool_calls
-                .iter()
-                .filter(|call| results.contains_key(&call.id) && !used.contains(&call.id))
-                .cloned()
-                .collect();
+            let mut kept = Vec::new();
+            let mut results = Vec::new();
+            for call in &message.tool_calls {
+                let result = owned
+                    .get_mut(&index)
+                    .and_then(|by_id| by_id.get_mut(&call.id))
+                    .and_then(VecDeque::pop_front);
+                if let Some(result) = result {
+                    kept.push(call.clone());
+                    results.push(result);
+                }
+            }
             if kept.is_empty() {
                 if !message.text_content().is_empty() {
                     let mut copy = message;
@@ -1919,17 +1948,10 @@ fn keep_complete_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
                 continue;
             }
             let mut copy = message;
-            copy.tool_calls = kept.clone();
+            copy.tool_calls = kept;
             out.push(copy);
-            for call in kept {
-                if let Some(result) = results.get(&call.id) {
-                    out.push(result.clone());
-                }
-                used.insert(call.id);
-            }
-        } else if message.role == Role::Tool {
-            continue;
-        } else {
+            out.extend(results);
+        } else if message.role != Role::Tool {
             out.push(message);
         }
     }
@@ -2202,6 +2224,57 @@ mod extended_compaction_tests {
     }
 
     #[test]
+    fn keep_complete_tool_pairs_scopes_duplicate_ids_by_assistant() {
+        let mut first = Message::assistant("first");
+        first.tool_calls = vec![ToolCall::new("shared", "read_file", json!({"path":"a"}))];
+        let mut second = Message::assistant("second");
+        second.tool_calls = vec![ToolCall::new("shared", "read_file", json!({"path":"b"}))];
+        let paired = keep_complete_tool_pairs(vec![
+            Message::user("goal"),
+            first,
+            tool_message("shared", "read_file", "first result"),
+            second,
+            tool_message("shared", "read_file", "second result"),
+        ]);
+        assert_eq!(paired.len(), 5);
+        assert_eq!(paired[1].text_content(), "first");
+        assert_eq!(paired[2].text_content(), "first result");
+        assert_eq!(paired[3].text_content(), "second");
+        assert_eq!(paired[4].text_content(), "second result");
+    }
+
+    #[tokio::test]
+    async fn cancellation_closes_each_duplicate_invocation_not_just_each_id() {
+        let stream = std::sync::Arc::new(crate::trace::TraceEventSink::default());
+        let runner = TurnRunner {
+            provider: std::sync::Arc::new(crate::trace::TraceChatProvider::default()),
+            stream: stream.clone(),
+            log: std::sync::Arc::new(crate::trace::TraceTurnLog::default()),
+            registry: ToolRegistry::default(),
+            approval: None,
+            observer: None,
+        };
+        let calls = vec![
+            ToolCall::new("shared", "read_file", json!({})),
+            ToolCall::new("shared", "write", json!({})),
+        ];
+        let completed = vec![tool_result_message("shared", "read_file", "done", &[])];
+        let context = TurnContext::minimal("mock/model");
+        let missing = runner.close_unfinished_with_messages(&context, &calls, &completed);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].name.as_deref(), Some("write"));
+        let events = stream.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "tool.error")
+                .count(),
+            1
+        );
+        assert_eq!(events.last().unwrap()["payload"]["name"], "write");
+    }
+
+    #[test]
     fn dedup_skips_pinned_ask_user_and_prune_is_idempotent_utf8_safe() {
         let mut a1 = Message::new(Role::Assistant, vec![]);
         a1.tool_calls = vec![
@@ -2305,19 +2378,19 @@ mod extended_compaction_tests {
             compaction_trigger_ratio: 0.85,
             context_window: 128_000,
             max_output_tokens: 8192,
-            model_limits: vec![ModelContextLimit {
-                model: "deepseek-v4-flash".into(),
-                context_window: 1_000_000,
-                max_output_tokens: 384_000,
-            }],
+            ..Default::default()
+        };
+        let profile = ModelProfile {
+            context_window: 1_000_000,
+            max_output_tokens: 384_000,
             ..Default::default()
         };
         assert_eq!(
-            high_water_tokens(&config, "deepseek/deepseek-v4-flash"),
+            high_water_tokens(&config, &profile),
             ((1_000_000 - 384_000) as f64 * 0.85) as u64
         );
         assert_eq!(
-            high_water_tokens(&config, "unknown/some-model"),
+            high_water_tokens(&config, &ModelProfile::default()),
             ((128_000 - 8192) as f64 * 0.85) as u64
         );
     }

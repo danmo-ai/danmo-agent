@@ -52,6 +52,17 @@ impl EmbeddedAgent {
         &self,
         request: CompactHistoryRequest,
     ) -> Result<AgentCheckpoint, AgentError> {
+        self.compact_history_with(request, |_| Ok(())).await
+    }
+
+    pub async fn compact_history_with<F>(
+        &self,
+        request: CompactHistoryRequest,
+        finalize: F,
+    ) -> Result<AgentCheckpoint, AgentError>
+    where
+        F: FnOnce(&mut AgentCheckpoint) -> Result<(), AgentError> + Send,
+    {
         if request.messages.is_empty() || request.retain_from_turn_id.is_empty() {
             return Err(AgentError::InvalidRun(
                 "compaction requires old messages and a retain cursor".into(),
@@ -88,10 +99,10 @@ impl EmbeddedAgent {
             .filter(|model| !model.is_empty())
         {
             if let Some((provider, model)) = model.split_once('/') {
-                provider_request.provider_id = provider.into();
-                provider_request.model_id = model.into();
+                provider_request.model.provider_config_id = provider.into();
+                provider_request.model.model_id = model.into();
             } else {
-                provider_request.model_id = model.into();
+                provider_request.model.model_id = model.into();
             }
         }
         let preparation = self
@@ -123,14 +134,14 @@ impl EmbeddedAgent {
         } else {
             &request.todo_source
         };
-        let mut todos = extract_latest_todos(todo_source);
-        if todos.is_empty() {
-            if let Some(previous) = &previous {
-                todos = previous.todos.clone();
-            }
-        }
-        let checkpoint = AgentCheckpoint {
-            session_id: record.request.external_session_id,
+        let todos = extract_latest_todos(todo_source).unwrap_or_else(|| {
+            previous
+                .as_ref()
+                .map(|value| value.todos.clone())
+                .unwrap_or_default()
+        });
+        let mut checkpoint = AgentCheckpoint {
+            session_id: record.request.external_session_id.clone(),
             turn_id: record.request.external_turn_id,
             summary: response.content,
             todos,
@@ -147,17 +158,25 @@ impl EmbeddedAgent {
             retain_from_turn_id: request.retain_from_turn_id,
             retain_skip_messages: request.retain_skip_messages,
         };
-        self.inner.store.save_checkpoint(&record.id, &checkpoint)?;
-        self.record_host_fact(
+        finalize(&mut checkpoint)?;
+        let event_payload = json!({
+            "filePath":format!("checkpoint_{}.json", checkpoint.turn_id),
+            "turnsCompacted":request.messages.len(),
+            "tokensBefore":request.token_estimate,
+            "tokensAfter":0,
+        });
+        let committed = self.inner.store.finalize_checkpoint(
             &record.id,
-            "context.compacted",
-            json!({
-                "filePath":format!("checkpoint_{}.json", checkpoint.turn_id),
-                "turnsCompacted":request.messages.len(),
-                "tokensBefore":request.token_estimate,
-                "tokensAfter":0,
-            }),
+            &checkpoint,
+            previous.as_ref(),
+            event_payload,
         )?;
+        if !committed {
+            return Err(AgentError::CheckpointConflict(
+                record.request.external_session_id.clone(),
+            ));
+        }
+        crate::notify(&self.inner.notifications);
         Ok(checkpoint)
     }
 }
@@ -212,7 +231,7 @@ fn serialize_conversation(messages: &[AgentMessage], truncate_len: usize) -> Str
     out
 }
 
-fn extract_latest_todos(messages: &[AgentMessage]) -> Vec<Value> {
+fn extract_latest_todos(messages: &[AgentMessage]) -> Option<Vec<Value>> {
     for message in messages.iter().rev() {
         if message.role != "assistant" {
             continue;
@@ -221,13 +240,17 @@ fn extract_latest_todos(messages: &[AgentMessage]) -> Vec<Value> {
             if call.name != "todowrite" {
                 continue;
             }
-            let items = parse_todo_args(&call.arguments);
-            if !items.is_empty() {
-                return items;
+            if call
+                .arguments
+                .get("todos")
+                .and_then(Value::as_array)
+                .is_some()
+            {
+                return Some(parse_todo_args(&call.arguments));
             }
         }
     }
-    Vec::new()
+    None
 }
 
 fn parse_todo_args(arguments: &Value) -> Vec<Value> {
@@ -409,7 +432,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let todos = extract_latest_todos(&messages);
+        let todos = extract_latest_todos(&messages).unwrap();
         assert_eq!(todos.len(), 2);
         assert_eq!(todos[0]["content"], "do A");
         assert_eq!(todos[1]["status"], "pending");
@@ -424,5 +447,27 @@ mod tests {
             ]),
             "<session-file-changes>\n- update a.rs (edit) turns=t1\n</session-file-changes>"
         );
+    }
+
+    #[test]
+    fn latest_empty_todowrite_clears_instead_of_inheriting() {
+        let messages = vec![AgentMessage {
+            role: "assistant".into(),
+            tool_calls: vec![
+                agent_core::AgentToolCall {
+                    id: "old".into(),
+                    name: "todowrite".into(),
+                    arguments: json!({"todos":[{"content":"stale"}]}),
+                },
+                agent_core::AgentToolCall {
+                    id: "clear".into(),
+                    name: "todowrite".into(),
+                    arguments: json!({"todos":[]}),
+                },
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(extract_latest_todos(&messages), Some(Vec::new()));
+        assert_eq!(extract_latest_todos(&[]), None);
     }
 }

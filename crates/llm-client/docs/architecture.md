@@ -27,7 +27,7 @@ The dependency direction never reverses. Metadata adapters do not import protoco
 
 ## MetadataAdapter
 
-`MetadataAdapter` has an associated `Source` and returns `ProviderModelMetadata`. The built-in models.dev v2 adapter accept already available JSON values. `IdentityAdapter` accepts neutral metadata directly. Other formats implement the same trait and can map their fields to ordered API declarations, capabilities, limits and dates.
+`MetadataAdapter` has an associated `Source` and returns `ProviderModelMetadata`. Source-specific DTOs and adapters (including models.dev v2) live in the calling application. `IdentityAdapter` accepts neutral metadata directly. Other formats implement the same trait and can map their fields to ordered API declarations, capabilities, limits and dates.
 
 The adapter does not choose a dialect implementation. It may preserve an explicit protocol declaration from the source, after which the common Resolver and DialectRegistry perform deterministic resolution. A missing binding intentionally selects the protocol's `standard` dialect; an explicitly requested unknown dialect remains an error.
 

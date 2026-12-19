@@ -1,8 +1,9 @@
 use futures_util::StreamExt;
+mod support;
+
 use llm_client::{
-    metadata::ModelsDevV2Input, ChatRequest, EffectiveParameter, Effort, Message,
-    ModelsDevV2Adapter, ParameterSource, Protocol, ReasoningConfig, ResolveOptions, ResolvedModel,
-    Resolver,
+    ChatRequest, EffectiveParameter, Effort, Message, ParameterSource, Protocol, ReasoningConfig,
+    ResolvedModel,
 };
 use serde_json::json;
 use wiremock::{
@@ -11,20 +12,7 @@ use wiremock::{
 };
 
 fn resolved(server: &MockServer, provider: &str, model: &str, protocol: &str) -> ResolvedModel {
-    let provider = json!({"id":provider,"name":provider});
-    let model = json!({
-        "id":model,"name":model,"release_date":"2025-06-01",
-        "modalities":{"input":["text"],"output":["text"]},
-        "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"toggle":true,"effort":["minimal","low","medium","high","xhigh","max"]}},
-        "api":{protocol:{"base_url":format!("{}/v1",server.uri())}}
-    });
-    Resolver::builtin()
-        .resolve(
-            &ModelsDevV2Adapter,
-            ModelsDevV2Input::new(provider, model),
-            ResolveOptions::default(),
-        )
-        .unwrap()
+    support::resolved(&server.uri(), provider, model, protocol, None)
 }
 fn reasoning(
     enabled: Option<bool>,

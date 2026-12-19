@@ -25,10 +25,10 @@ pub use endpoint::{AuthStyle, Credential, EndpointOverride, EndpointSpec};
 pub use error::{Error, Result};
 pub use event::ChatEvent;
 pub use metadata::{
-    IdentityAdapter, MetadataAdapter, ModelParameterSources, ModelsDevV2Adapter,
-    NormalizedModelParameters, NormalizedReasoningParameters, ParameterSource, ProviderMetadata,
-    ProviderModelMetadata, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS,
-    DEFAULT_REASONING_EFFORT, DEFAULT_REASONING_EFFORTS,
+    IdentityAdapter, MetadataAdapter, ModelParameterSources, NormalizedModelParameters,
+    NormalizedReasoningParameters, ParameterSource, ProviderMetadata, ProviderModelMetadata,
+    DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_REASONING_EFFORT,
+    DEFAULT_REASONING_EFFORTS,
 };
 pub use prepare::{EffectiveChatParameters, EffectiveParameter, EffectiveReasoning, PreparedChat};
 pub use protocol::Protocol;

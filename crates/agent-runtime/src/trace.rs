@@ -947,6 +947,223 @@ mod tests {
             diff(&expected, &trace).differences
         );
     }
+
+    struct ControlledApprovalHandler {
+        waiting: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        approved: bool,
+        abandoned: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ApprovalHandler for ControlledApprovalHandler {
+        async fn create_approval(
+            &self,
+            _tool: &str,
+            _description: &str,
+        ) -> Result<String, RunError> {
+            Ok("approval-controlled".into())
+        }
+        async fn wait_approval(
+            &self,
+            _approval_id: &str,
+            _cancellation: CancellationToken,
+        ) -> Result<bool, RunError> {
+            Ok(self.approved)
+        }
+        fn abandon_approval(&self, _approval_id: &str) {
+            self.abandoned
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn wait_approval_outcome(
+            &self,
+            _approval_id: &str,
+            cancellation: CancellationToken,
+        ) -> Result<ApprovalOutcome, RunError> {
+            self.waiting.notify_one();
+            tokio::select! {
+                _ = self.release.notified() => Ok(ApprovalOutcome {
+                    approved: self.approved,
+                    scope: "once".into(),
+                }),
+                _ = cancellation.cancelled() => Err(RunError::Cancelled),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_wait_pauses_whole_batch_then_executes_in_call_order() {
+        let approval = Arc::new(ControlledApprovalHandler {
+            waiting: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            approved: true,
+            abandoned: 0.into(),
+        });
+        let stream = Arc::new(TraceEventSink::default());
+        let mut registry = crate::ToolRegistry::default();
+        registry.register(Arc::new(TraceToolHandler {
+            name: "risky_tool".into(),
+            high_risk: true,
+            delay_ms: 30,
+            ..TraceToolHandler::new("risky_tool")
+        }));
+        registry.register(Arc::new(TraceToolHandler {
+            name: "safe_tool".into(),
+            delay_ms: 1,
+            ..TraceToolHandler::new("safe_tool")
+        }));
+        let runner = crate::TurnRunner {
+            provider: Arc::new(TraceChatProvider::with_responses(vec![
+                TraceChatProvider::parallel_tool_calls(&[
+                    ("safe-id", "safe_tool"),
+                    ("risky-id", "risky_tool"),
+                ]),
+                TraceChatProvider::text("approved"),
+            ])),
+            stream: stream.clone(),
+            log: Arc::new(TraceTurnLog::default()),
+            registry,
+            approval: Some(approval.clone()),
+            observer: None,
+        };
+        let running = tokio::spawn(async move {
+            runner
+                .run(
+                    TurnContext::minimal("mock/model"),
+                    RunConfig {
+                        max_steps: 5,
+                        interactive_permissions: true,
+                        ..Default::default()
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        approval.waiting.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let before = stream.events();
+        assert!(before.iter().any(|event| event["type"] == "permission.ask"));
+        assert!(!before.iter().any(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("tool.pending" | "tool.running" | "tool.completed")
+            )
+        }));
+        approval.release.notify_one();
+        assert_eq!(running.await.unwrap().unwrap().status, "done");
+        let completed = stream
+            .events()
+            .into_iter()
+            .filter(|event| event["type"] == "tool.completed")
+            .map(|event| event["payload"]["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(completed, vec!["safe_tool", "risky_tool"]);
+    }
+
+    #[tokio::test]
+    async fn approval_rejection_only_soft_fails_that_call() {
+        let trace = run_fixture_scenario(
+            vec![
+                Ok(TraceChatProvider::parallel_tool_calls(&[
+                    ("risky-id", "risky_tool"),
+                    ("safe-id", "safe_tool"),
+                ])),
+                Ok(TraceChatProvider::text("continued")),
+            ],
+            vec![
+                TraceToolHandler {
+                    name: "risky_tool".into(),
+                    high_risk: true,
+                    ..TraceToolHandler::new("risky_tool")
+                },
+                TraceToolHandler::new("safe_tool"),
+            ],
+            RunConfig {
+                max_steps: 5,
+                interactive_permissions: true,
+                ..Default::default()
+            },
+            Some(false),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(trace.events.iter().any(|event| {
+            event["type"] == "tool.error"
+                && event["payload"]["name"] == "risky_tool"
+                && event["payload"]["error"] == "approval rejected"
+        }));
+        assert!(trace.events.iter().any(|event| {
+            event["type"] == "tool.completed" && event["payload"]["name"] == "safe_tool"
+        }));
+    }
+
+    #[tokio::test]
+    async fn cancelling_approval_wait_closes_every_call_without_executing_tools() {
+        let approval = Arc::new(ControlledApprovalHandler {
+            waiting: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            approved: true,
+            abandoned: 0.into(),
+        });
+        let stream = Arc::new(TraceEventSink::default());
+        let log = Arc::new(TraceTurnLog::default());
+        let mut registry = crate::ToolRegistry::default();
+        registry.register(Arc::new(TraceToolHandler {
+            name: "risky_tool".into(),
+            high_risk: true,
+            ..TraceToolHandler::new("risky_tool")
+        }));
+        registry.register(Arc::new(TraceToolHandler::new("safe_tool")));
+        let runner = crate::TurnRunner {
+            provider: Arc::new(TraceChatProvider::with_responses(vec![
+                TraceChatProvider::parallel_tool_calls(&[
+                    ("risky-id", "risky_tool"),
+                    ("safe-id", "safe_tool"),
+                ]),
+            ])),
+            stream: stream.clone(),
+            log: log.clone(),
+            registry,
+            approval: Some(approval.clone()),
+            observer: None,
+        };
+        let cancellation = CancellationToken::new();
+        let task_cancellation = cancellation.clone();
+        let running = tokio::spawn(async move {
+            runner
+                .run(
+                    TurnContext::minimal("mock/model"),
+                    RunConfig {
+                        max_steps: 5,
+                        interactive_permissions: true,
+                        ..Default::default()
+                    },
+                    task_cancellation,
+                )
+                .await
+        });
+        approval.waiting.notified().await;
+        cancellation.cancel();
+        assert!(matches!(running.await.unwrap(), Err(RunError::Cancelled)));
+        assert_eq!(
+            approval.abandoned.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(!stream.events().iter().any(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("tool.pending" | "tool.running")
+            )
+        }));
+        let results = log.entries.lock().unwrap();
+        let cancelled = results
+            .iter()
+            .filter(|entry| entry["type"] == "tool_result")
+            .map(|entry| entry["data"]["output"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(cancelled, vec!["cancelled", "cancelled"]);
+    }
+
     struct SessionApprovalHandler {
         created: Mutex<usize>,
     }
@@ -1171,6 +1388,240 @@ mod tests {
             .events
             .iter()
             .any(|event| event["type"] == "permission.ask"));
+    }
+
+    struct FailingEventSink {
+        inner: TraceEventSink,
+        fail_permission: bool,
+        fail_ask: bool,
+    }
+    impl EventSink for FailingEventSink {
+        fn publish(&self, session_id: &str, turn_id: &str, typ: &str, payload: Value) {
+            self.inner.publish(session_id, turn_id, typ, payload);
+        }
+        fn publish_checked(
+            &self,
+            session_id: &str,
+            turn_id: &str,
+            typ: &str,
+            payload: Value,
+        ) -> Result<(), RunError> {
+            if self.fail_permission && typ == "permission.ask" {
+                return Err(RunError::Tool("permission event store failed".into()));
+            }
+            self.inner
+                .publish_checked(session_id, turn_id, typ, payload)
+        }
+        fn interaction_pending(
+            &self,
+            _session_id: &str,
+            _turn_id: &str,
+            _payload: Value,
+        ) -> Result<(), RunError> {
+            if self.fail_ask {
+                return Err(RunError::Tool("ask event store failed".into()));
+            }
+            Ok(())
+        }
+        fn events_since(&self, session_id: &str) -> Vec<Value> {
+            self.inner.events_since(session_id)
+        }
+    }
+
+    struct RecordingApproval {
+        waits: std::sync::atomic::AtomicUsize,
+        abandoned: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ApprovalHandler for RecordingApproval {
+        async fn create_approval(
+            &self,
+            _tool: &str,
+            _description: &str,
+        ) -> Result<String, RunError> {
+            Ok("approval-1".into())
+        }
+        async fn wait_approval(
+            &self,
+            _approval_id: &str,
+            _cancellation: CancellationToken,
+        ) -> Result<bool, RunError> {
+            self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        }
+        fn abandon_approval(&self, _approval_id: &str) {
+            self.abandoned
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct FailingWaitApproval {
+        abandoned: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ApprovalHandler for FailingWaitApproval {
+        async fn create_approval(
+            &self,
+            _tool: &str,
+            _description: &str,
+        ) -> Result<String, RunError> {
+            Ok("approval-wait-error".into())
+        }
+        async fn wait_approval(
+            &self,
+            _approval_id: &str,
+            _cancellation: CancellationToken,
+        ) -> Result<bool, RunError> {
+            Err(RunError::Tool("approval store read failed".into()))
+        }
+        fn abandon_approval(&self, _approval_id: &str) {
+            self.abandoned
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_wait_error_expires_request_and_keeps_other_calls_going() {
+        let approval = Arc::new(FailingWaitApproval {
+            abandoned: 0.into(),
+        });
+        let stream = Arc::new(TraceEventSink::default());
+        let mut registry = crate::ToolRegistry::default();
+        registry.register(Arc::new(TraceToolHandler {
+            name: "risky_tool".into(),
+            high_risk: true,
+            ..TraceToolHandler::new("risky_tool")
+        }));
+        registry.register(Arc::new(TraceToolHandler::new("safe_tool")));
+        let runner = crate::TurnRunner {
+            provider: Arc::new(TraceChatProvider::with_responses(vec![
+                TraceChatProvider::parallel_tool_calls(&[
+                    ("risky-id", "risky_tool"),
+                    ("safe-id", "safe_tool"),
+                ]),
+                TraceChatProvider::text("continued"),
+            ])),
+            stream: stream.clone(),
+            log: Arc::new(TraceTurnLog::default()),
+            registry,
+            approval: Some(approval.clone()),
+            observer: None,
+        };
+        let report = runner
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    max_steps: 5,
+                    interactive_permissions: true,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status, "done");
+        assert_eq!(
+            approval.abandoned.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(stream.events().iter().any(|event| {
+            event["type"] == "tool.error" && event["payload"]["error"] == "approval wait failed"
+        }));
+        assert!(stream.events().iter().any(|event| {
+            event["type"] == "tool.completed" && event["payload"]["name"] == "safe_tool"
+        }));
+    }
+
+    #[tokio::test]
+    async fn permission_event_failure_abandons_approval_without_waiting() {
+        let stream = Arc::new(FailingEventSink {
+            inner: TraceEventSink::default(),
+            fail_permission: true,
+            fail_ask: false,
+        });
+        let log = Arc::new(TraceTurnLog::default());
+        let approval = Arc::new(RecordingApproval {
+            waits: 0.into(),
+            abandoned: 0.into(),
+        });
+        let mut registry = crate::ToolRegistry::default();
+        registry.register(Arc::new(TraceToolHandler {
+            high_risk: true,
+            ..TraceToolHandler::new("risky_tool")
+        }));
+        let runner = crate::TurnRunner {
+            provider: Arc::new(TraceChatProvider::with_responses(vec![
+                TraceChatProvider::tool_call("risky-id", "risky_tool"),
+                TraceChatProvider::text("handled"),
+            ])),
+            stream,
+            log: log.clone(),
+            registry,
+            approval: Some(approval.clone()),
+            observer: None,
+        };
+        let report = runner
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    max_steps: 5,
+                    interactive_permissions: true,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status, "done");
+        assert_eq!(approval.waits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            approval.abandoned.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(log.entries.lock().unwrap().iter().any(|entry| {
+            entry["type"] == "tool_result"
+                && entry["data"]["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("permission ask could not be persisted"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn ask_pending_event_failure_closes_tool_without_waiting() {
+        let stream = Arc::new(FailingEventSink {
+            inner: TraceEventSink::default(),
+            fail_permission: false,
+            fail_ask: true,
+        });
+        let log = Arc::new(TraceTurnLog::default());
+        let mut registry = crate::ToolRegistry::default();
+        registry.register(Arc::new(TraceToolHandler::new("ask_user")));
+        let runner = crate::TurnRunner {
+            provider: Arc::new(TraceChatProvider::with_responses(vec![
+                TraceChatProvider::tool_call("ask-id", "ask_user"),
+            ])),
+            stream,
+            log: log.clone(),
+            registry,
+            approval: None,
+            observer: None,
+        };
+        let error = runner
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    max_steps: 5,
+                    auto_approve: true,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ask event store failed"));
+        assert!(log.entries.lock().unwrap().iter().any(|entry| {
+            entry["type"] == "tool_result" && entry["data"]["output"] == "cancelled"
+        }));
     }
 
     #[tokio::test]

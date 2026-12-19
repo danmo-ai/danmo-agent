@@ -1,6 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/agent", "crates/agent-core", "crates/agent-catalog", "crates/agent-mcp", "crates/agent-proto", "crates/agent-runtime", "crates/agent-settings", "crates/agent-store", "crates/agent-tool-registry", "crates/agent-builtin-tools", "crates/agentd", "crates/agent-provider", "crates/llm-client", "crates/llm-types"]
+members = [
+    "crates/agent",
+    "crates/agent-core",
+    "crates/agent-mcp",
+    "crates/agent-proto",
+    "crates/agent-runtime",
+    "crates/agent-store",
+    "crates/agent-tool-registry",
+    "crates/agent-builtin-tools",
+    "crates/llm-client",
+    "crates/llm-types",
+]
 
 [workspace.package]
 version = "0.1.0"

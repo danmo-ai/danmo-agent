@@ -76,6 +76,20 @@ fn exact_binding_wins_over_provider_and_standard_defaults() {
 }
 
 #[test]
+fn explicit_bare_dialect_is_scoped_to_the_selected_protocol() {
+    let registry = DialectRegistry::builtin();
+    let resolved = registry
+        .resolve(
+            "deepseek",
+            "deepseek-chat",
+            Protocol::OpenAiChat,
+            Some(&llm_client::DialectId::new("deepseek")),
+        )
+        .unwrap();
+    assert_eq!(resolved.id.as_str(), "openai_chat/deepseek");
+}
+
+#[test]
 fn effort_mapping_is_part_of_dialect() {
     assert_eq!(
         llm_client::dialect::map_effort(Effort::Medium, EffortMapping::DeepSeek),

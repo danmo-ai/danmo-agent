@@ -2,13 +2,6 @@ syntax = "proto3";
 package danmo.agent.v1;
 option go_package = "danmo-work/core/adapter/llm/agentpb";
 
-service LlmService {
-  rpc PrepareChat(ChatRequest) returns (PrepareChatResponse);
-  rpc Chat(ChatRequest) returns (ChatResponse);
-  rpc ChatStream(ChatRequest) returns (stream ChatEvent);
-  rpc CancelCall(CancelCallRequest) returns (CancelCallResponse);
-}
-
 // Legacy unary host-side executor; new cross-language hosts use ToolBridge.
 service ToolExecutor {
   rpc Execute(ToolExecutionRequest) returns (ToolExecutionResult);
@@ -26,88 +19,6 @@ service ToolService {
 // automatically removed when the host disconnects.
 service ToolBridge {
   rpc Open(stream ToolBridgeHostMessage) returns (stream ToolBridgeAgentMessage);
-}
-
-service ModelSettingsService {
-  rpc GetModelSettings(ModelSettingsRequest) returns (ModelSettingsResponse);
-  rpc ConfigureProvider(ConfigureProviderRequest) returns (ModelSettingsResponse);
-  rpc EnableModel(EnableModelRequest) returns (ModelSettingsResponse);
-  rpc DisableModel(DisableModelRequest) returns (ModelSettingsResponse);
-}
-
-service CatalogService {
-  rpc GetProviderModels(ProviderModelsRequest) returns (ProviderModelsResponse);
-  rpc RefreshProviderModels(ProviderModelsRequest) returns (ProviderModelsResponse);
-  rpc ResolveModel(ResolveModelRequest) returns (ResolveModelResponse);
-  rpc UpdateMetadata(UpdateMetadataRequest) returns (UpdateMetadataResponse);
-  rpc GetCatalogStatus(Empty) returns (CatalogStatusResponse);
-}
-
-message ChatRequest {
-  string call_id = 1;
-  string provider_id = 2;
-  string model_id = 3;
-  string request_json = 4;
-  string credential = 5;
-  string base_url = 6;
-  string protocol = 7;
-  string dialect = 8;
-  string upstream_model_id = 9;
-  string auth_style = 10;
-  uint64 timeout_ms = 11;
-}
-
-message PrepareChatResponse {
-  string effective_json = 1;
-}
-
-message ChatResponse {
-  bool ok = 1;
-  string response_json = 2;
-  string effective_json = 3;
-  string error_kind = 4;
-  string error_message = 5;
-  uint32 http_status = 6;
-  string error_body_json = 7;
-  string request_id = 8;
-  uint64 retry_after_ms = 9;
-}
-
-message ChatEvent {
-  string effective_json = 1;
-  string event_json = 2;
-  string error_kind = 3;
-  string error_message = 4;
-  uint32 http_status = 5;
-  string error_body_json = 6;
-  bool done = 7;
-}
-
-message CancelCallRequest { string call_id = 1; }
-message CancelCallResponse { bool cancelled = 1; }
-
-message ProviderModelsRequest {
-  string provider_id = 1;
-  bool force_refresh = 2;
-}
-message ProviderModelsResponse {
-  string provider_json = 1;
-  bool stale = 2;
-  string retrieved_at = 3;
-}
-
-message ResolveModelRequest {
-  string provider_id = 1;
-  string model_id = 2;
-  string base_url = 3;
-  string protocol = 4;
-  string dialect = 5;
-  string upstream_model_id = 6;
-  string auth_style = 7;
-}
-message ResolveModelResponse {
-  string resolved_json = 1;
-  string parameters_json = 2;
 }
 
 message ToolExecutionRequest {
@@ -170,51 +81,3 @@ message ToolBridgeUnregistered { string tool_id = 1; bool removed = 2; }
 message ToolBridgeResult { string call_id = 1; ToolExecutionResult result = 2; }
 message ToolBridgeCancel { string call_id = 1; string reason = 2; }
 message ToolBridgeError { string message = 1; string tool_id = 2; string call_id = 3; }
-
-message ModelSettingsRequest { string scope = 1; }
-message ConnectionPatch {
-  optional string base_url = 1;
-  optional string secret_ref = 2;
-  optional string protocol = 3;
-  optional string dialect = 4;
-  optional string upstream_model_id = 5;
-  optional string auth_style = 6;
-}
-message ConfigureProviderRequest {
-  string scope = 1;
-  string provider_id = 2;
-  ConnectionPatch patch = 3;
-}
-message EnableModelRequest {
-  string scope = 1;
-  string provider_id = 2;
-  string model_id = 3;
-  ConnectionPatch patch = 4;
-}
-message DisableModelRequest {
-  string scope = 1;
-  string provider_id = 2;
-  string model_id = 3;
-}
-message ModelSettingsResponse {
-  string settings_json = 1;
-  string resolved_json = 2;
-  string parameters_json = 3;
-}
-
-message Empty {}
-message UpdateMetadataRequest { bool force = 1; }
-message UpdateMetadataResponse {
-  bool attempted = 1;
-  uint32 providers_updated = 2;
-  string last_attempt_at = 3;
-  string last_success_at = 4;
-  string last_error = 5;
-}
-message CatalogStatusResponse {
-  uint64 last_attempt_at = 1;
-  uint64 last_success_at = 2;
-  string last_error = 3;
-  uint32 provider_count = 4;
-  bool update_running = 5;
-}

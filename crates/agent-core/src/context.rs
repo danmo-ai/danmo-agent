@@ -39,6 +39,7 @@ pub struct ToolContext {
     pub model_id: String,
     pub context: String,
     pub plan_mode: bool,
+    pub model_profile: llm_types::ModelProfile,
     pub turn_path: Vec<TurnPathEntry>,
     pub workspace: Option<Arc<dyn Workspace>>,
     pub network_approved: bool,
@@ -60,6 +61,7 @@ impl ToolContext {
             model_id: context.model_id.clone(),
             context: context.context.clone(),
             plan_mode: context.plan_mode,
+            model_profile: llm_types::ModelProfile::default(),
             turn_path: context.turn_path.clone(),
             workspace: None,
             network_approved: false,
@@ -76,6 +78,10 @@ impl ToolContext {
 
     pub fn model_ref(&self) -> String {
         format!("{}/{}", self.provider_id, self.model_id)
+    }
+
+    pub fn supports_vision(&self) -> bool {
+        self.model_id.trim().is_empty() || self.model_profile.supports_vision
     }
 
     /// JSON payload carried to out-of-process tool hosts (ToolBridge / legacy

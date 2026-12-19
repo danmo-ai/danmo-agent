@@ -1,4 +1,5 @@
 use crate::AgentAttachment;
+use llm_types::GenerationOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,6 +38,30 @@ pub struct TurnPathEntry {
     pub agent_id: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelSelection {
+    /// Host-owned configured provider instance, not a models.dev vendor ID.
+    pub provider_config_id: String,
+    pub model_id: String,
+    /// Opaque host settings/tenant scope.
+    pub scope: String,
+}
+
+impl ModelSelection {
+    pub fn new(provider_config_id: impl Into<String>, model_id: impl Into<String>) -> Self {
+        Self {
+            provider_config_id: provider_config_id.into(),
+            model_id: model_id.into(),
+            scope: String::new(),
+        }
+    }
+
+    pub fn model_ref(&self) -> String {
+        format!("{}/{}", self.provider_config_id, self.model_id)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubmitRun {
@@ -47,9 +72,8 @@ pub struct SubmitRun {
     pub parent_run_id: String,
     pub agent_id: String,
     pub agent_mode: String,
-    pub provider_id: String,
-    pub model_id: String,
-    pub settings_scope: String,
+    pub model: ModelSelection,
+    pub generation: GenerationOptions,
     pub project_id: String,
     pub skill_grants: Vec<String>,
     pub plan_mode: bool,
@@ -93,6 +117,8 @@ pub struct RunRecord {
     pub request: SubmitRun,
     #[serde(default, skip_serializing)]
     pub provider_snapshot: Option<Value>,
+    #[serde(default)]
+    pub model_profile: llm_types::ModelProfile,
     pub status: String,
     pub result: Option<RunResult>,
     pub created_at: u64,

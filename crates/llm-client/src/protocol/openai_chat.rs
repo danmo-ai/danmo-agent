@@ -221,7 +221,15 @@ fn insert_number(body: &mut Map<String, Value>, field: &str, value: Option<f64>)
 
 fn encode_messages(request: &ChatRequest, dialect: &DialectSpec) -> Vec<Value> {
     let mut output = Vec::new();
+    let mut deferred_images = Vec::new();
     for message in &request.messages {
+        // Tool results answering one assistant tool_calls message must stay
+        // contiguous. Image-bearing tool results are split into a text tool
+        // message followed by a user image message, so emit those image
+        // messages only after the whole run of tool messages.
+        if message.role != Role::Tool {
+            output.append(&mut deferred_images);
+        }
         let has_images = message
             .content
             .iter()
@@ -249,11 +257,12 @@ fn encode_messages(request: &ChatRequest, dialect: &DialectSpec) -> Vec<Value> {
                     .cloned(),
             );
             let image_message = Message::new(Role::User, image_parts);
-            output.push(encode_message(&image_message, dialect));
+            deferred_images.push(encode_message(&image_message, dialect));
         } else {
             output.push(encode_message(message, dialect));
         }
     }
+    output.append(&mut deferred_images);
     output
 }
 

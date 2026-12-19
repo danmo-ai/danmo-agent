@@ -214,11 +214,16 @@ impl DialectRegistry {
         explicit: Option<&DialectId>,
     ) -> Result<DialectSpec> {
         if let Some(id) = explicit {
-            let spec = self.get(id)?;
+            let qualified = if id.as_str().contains('/') {
+                id.clone()
+            } else {
+                DialectId::new(format!("{}/{}", protocol.as_str(), id.as_str()))
+            };
+            let spec = self.get(&qualified)?;
             if spec.protocol != protocol {
                 return Err(Error::MetadataConflict(format!(
                     "dialect {} belongs to {}, not {}",
-                    id,
+                    qualified,
                     spec.protocol.as_str(),
                     protocol.as_str()
                 )));

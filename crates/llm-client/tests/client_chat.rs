@@ -1,8 +1,7 @@
 use futures_util::StreamExt;
-use llm_client::{
-    metadata::ModelsDevV2Input, ChatEvent, ChatRequest, Credential, Effort, Message,
-    ModelsDevV2Adapter, ReasoningConfig, ResolveOptions, Resolver,
-};
+mod support;
+
+use llm_client::{ChatEvent, ChatRequest, Credential, Effort, Message, ReasoningConfig};
 use serde_json::{json, Value};
 use wiremock::{
     matchers::{body_partial_json, header, method, path},
@@ -10,21 +9,7 @@ use wiremock::{
 };
 
 fn resolved(url: &str, provider: &str, model: &str) -> llm_client::ResolvedModel {
-    let provider_json = json!({"id":provider,"name":provider});
-    let model_json = json!({
-        "id":model,"name":model,"release_date":"2025-06-01",
-        "modalities":{"input":["text"],"output":["text"]},
-        "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"toggle":true,"effort":["low","high"]}},
-        "api":{"chat-completions":{"base_url":format!("{url}/v1"),"compatibility":{"reasoning_field":"reasoning_content","max_tokens_field":"max_tokens"}}},
-        "recommended_api":"chat-completions"
-    });
-    Resolver::builtin()
-        .resolve(
-            &ModelsDevV2Adapter,
-            ModelsDevV2Input::new(provider_json, model_json),
-            ResolveOptions::default(),
-        )
-        .unwrap()
+    support::resolved(url, provider, model, "chat-completions", None)
 }
 
 #[tokio::test]

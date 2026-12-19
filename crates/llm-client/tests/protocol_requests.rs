@@ -1,7 +1,8 @@
+mod support;
+
 use llm_client::{
-    metadata::ModelsDevV2Input, ChatRequest, ContentPart, DialectId, EndpointOverride, ImageSource,
-    Message, ModelsDevV2Adapter, ReasoningConfig, ReasoningReplay, ResolveOptions, ResolvedModel,
-    Resolver, Role, Tool, ToolCall,
+    ChatRequest, ContentPart, ImageSource, Message, ReasoningConfig, ReasoningReplay,
+    ResolvedModel, Role, Tool, ToolCall,
 };
 use serde_json::json;
 use wiremock::{
@@ -16,26 +17,7 @@ fn resolved(
     protocol: &str,
     dialect: Option<&str>,
 ) -> ResolvedModel {
-    let provider_json = json!({"id":provider,"name":provider});
-    let model_json = json!({
-        "id":model,"name":model,"release_date":"2025-06-01",
-        "modalities":{"input":["text","image"],"output":["text"]},
-        "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"toggle":true,"effort":["minimal","low","medium","high","xhigh","max"]}},
-        "api":{protocol:{"base_url":format!("{}/v1", server.uri())}}
-    });
-    let options = ResolveOptions {
-        endpoint: EndpointOverride {
-            dialect: dialect.map(DialectId::from),
-            ..Default::default()
-        },
-    };
-    Resolver::builtin()
-        .resolve(
-            &ModelsDevV2Adapter,
-            ModelsDevV2Input::new(provider_json, model_json),
-            options,
-        )
-        .unwrap()
+    support::resolved(&server.uri(), provider, model, protocol, dialect)
 }
 
 fn chat_request() -> ChatRequest {
@@ -184,6 +166,85 @@ async fn responses_sends_sampling_and_tool_image_output() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn openai_chat_keeps_tool_results_contiguous_with_image_outputs() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+        .mount(&server)
+        .await;
+    let client = llm_client::LlmClient::builder(resolved(
+        &server,
+        "deepseek",
+        "deepseek-modern",
+        "chat-completions",
+        None,
+    ))
+    .build()
+    .unwrap();
+    let mut assistant = Message::assistant("looking at renders");
+    assistant.tool_calls.push(ToolCall::new(
+        "call_1",
+        "read_image",
+        json!({"path":"a.png"}),
+    ));
+    assistant.tool_calls.push(ToolCall::new(
+        "call_2",
+        "read_image",
+        json!({"path":"b.png"}),
+    ));
+    let mut tool_a = Message::tool("call_1", "Read image a.png");
+    tool_a.name = Some("read_image".into());
+    tool_a.content.push(ContentPart::Image {
+        image: ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+        },
+    });
+    let mut tool_b = Message::tool("call_2", "Read image b.png");
+    tool_b.name = Some("read_image".into());
+    tool_b.content.push(ContentPart::Image {
+        image: ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "BB==".into(),
+        },
+    });
+    client
+        .chat(ChatRequest {
+            messages: vec![Message::user("go"), assistant, tool_a, tool_b],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = requests[0].body_json().unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let roles: Vec<_> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["user", "assistant", "tool", "tool", "user", "user"]
+    );
+    assert_eq!(messages[2]["tool_call_id"], "call_1");
+    assert_eq!(messages[3]["tool_call_id"], "call_2");
+    assert_eq!(
+        messages[4]["content"][0]["text"],
+        "[Image output of tool read_image]"
+    );
+    assert_eq!(
+        messages[4]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,AA=="
+    );
+    assert_eq!(
+        messages[5]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,BB=="
+    );
 }
 
 #[tokio::test]

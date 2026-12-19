@@ -1,5 +1,7 @@
 # llm-client
 
+简体中文 | [English](README.en.md)
+
 一个以 **Protocol + Dialect** 为核心的 Rust LLM Client。模型元数据由上游提供；本库不会访问、更新或缓存 models.dev，也不会在调用模型时隐式获取模型目录。
 
 本 crate 位于 danmo-agent 仓库的 `crates/llm-client`，仍保持独立包名与公开 API。外部项目可以直接依赖它，无需依赖 danmo-agent 的其他 crate：
@@ -30,29 +32,14 @@ models.dev / 数据库 / 本地配置 / 其他模型目录
 
 - `ProtocolCodec` 实现 OpenAI Chat、OpenAI Responses、Anthropic Messages 和 Gemini GenerateContent 标准协议。
 - `DialectSpec` 完整描述 DeepSeek、Qwen、Kimi、Kimi Code、Kimi K3、GLM、MiniMax 等线上差异，包括 reasoning 请求、历史回放、流式响应、Usage 和软错误。
-- `MetadataAdapter` 是其他模型元数据格式的扩展点。models.dev v2 只是一个内置的无网络 JSON adapter。
+- `MetadataAdapter` 是外部模型元数据格式的扩展点；models.dev v2 的 DTO 和 JSON 适配由调用方（当前为 danmo-work）实现。
 - Resolver 只接受 `release_date >= 2025-01-01` 的模型。缺少年份、旧模型、未知显式方言和元数据冲突都会明确报错。
 - 未命中 provider/model 方言绑定时，使用所选 Protocol 的 `standard` 方言；显式指定未知 Dialect 仍然报错。
 - `ResolvedModel.parameters` 提供归一化默认参数：缺失时采用 256K context、32K output 和统一 reasoning efforts；元数据已声明的值始终优先。
 
-## models.dev 兼容输入
+## 中立元数据输入
 
-上游负责下载和选择 provider/model，JSON 可以直接来自缓存：
-
-```rust
-use llm_client::{
-    metadata::ModelsDevV2Input, ModelsDevV2Adapter, ResolveOptions, Resolver,
-};
-
-let input = ModelsDevV2Input::from_provider_json(provider_json_bytes, "kimi-k3")?;
-let resolved = Resolver::builtin().resolve(
-    &ModelsDevV2Adapter,
-    input,
-    ResolveOptions::default(),
-)?;
-```
-
-这个操作不执行 HTTP。`from_provider_json` 只从已给出的文档中选择模型并反序列化。
+上游负责下载、缓存和选择 provider/model。可以直接构造 `ProviderModelMetadata` 并调用 `Resolver::resolve_metadata`，也可以在外部格式上实现 `MetadataAdapter`；本 crate 不包含 models.dev DTO 或 adapter。
 
 ## 其他元数据格式
 

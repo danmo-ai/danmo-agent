@@ -59,7 +59,8 @@ impl SqliteRunStore {
                 result_json TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                provider_snapshot_json TEXT
+                provider_snapshot_json TEXT,
+                model_profile_json TEXT
             );
             CREATE TABLE IF NOT EXISTS compaction_checkpoints (
                 session_id TEXT PRIMARY KEY,
@@ -115,6 +116,20 @@ impl SqliteRunStore {
                 [],
             )?;
         }
+        let has_model_profile = {
+            let mut statement = conn.prepare("PRAGMA table_info(runs)")?;
+            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for column in columns {
+                if column? == "model_profile_json" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_model_profile {
+            conn.execute("ALTER TABLE runs ADD COLUMN model_profile_json TEXT", [])?;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?1)",
             [now_millis()],
@@ -144,8 +159,8 @@ impl SqliteRunStore {
             return Ok(existing);
         }
         tx.execute(
-            "INSERT INTO runs(id, command_id, request_json, status, result_json, created_at, updated_at, provider_snapshot_json) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)",
-            params![run.id, run.command_id, request_json, run.status, run.created_at, run.updated_at, run.provider_snapshot.as_ref().map(serde_json::to_string).transpose()?],
+            "INSERT INTO runs(id, command_id, request_json, status, result_json, created_at, updated_at, provider_snapshot_json, model_profile_json) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8)",
+            params![run.id, run.command_id, request_json, run.status, run.created_at, run.updated_at, run.provider_snapshot.as_ref().map(serde_json::to_string).transpose()?, serde_json::to_string(&run.model_profile)?],
         )?;
         tx.commit()?;
         Ok(run.clone())
@@ -194,7 +209,7 @@ impl SqliteRunStore {
     pub fn list_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
         let conn = self.conn.lock().expect("run store lock");
         let mut statement = conn.prepare(
-            "SELECT id, command_id, request_json, status, result_json, created_at, updated_at, provider_snapshot_json FROM runs ORDER BY id",
+            "SELECT id, command_id, request_json, status, result_json, created_at, updated_at, provider_snapshot_json, model_profile_json FROM runs ORDER BY id",
         )?;
         let rows = statement.query_map([], run_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -277,8 +292,8 @@ impl SqliteRunStore {
             return Ok(existing);
         }
         tx.execute(
-            "INSERT INTO runs(id,command_id,request_json,status,result_json,created_at,updated_at,provider_snapshot_json) VALUES (?1,?2,?3,?4,NULL,?5,?6,?7)",
-            params![run.id,run.command_id,request_json,run.status,run.created_at,run.updated_at,run.provider_snapshot.as_ref().map(serde_json::to_string).transpose()?],
+            "INSERT INTO runs(id,command_id,request_json,status,result_json,created_at,updated_at,provider_snapshot_json,model_profile_json) VALUES (?1,?2,?3,?4,NULL,?5,?6,?7,?8)",
+            params![run.id,run.command_id,request_json,run.status,run.created_at,run.updated_at,run.provider_snapshot.as_ref().map(serde_json::to_string).transpose()?, serde_json::to_string(&run.model_profile)?],
         )?;
         for entry in initial {
             insert_journal_tx(&tx, run, entry)?;
@@ -488,6 +503,47 @@ impl SqliteRunStore {
         )?;
         Ok(())
     }
+    pub fn finalize_checkpoint(
+        &self,
+        run_id: &str,
+        checkpoint: &agent_core::AgentCheckpoint,
+        expected: Option<&agent_core::AgentCheckpoint>,
+        event_payload: Value,
+    ) -> Result<bool, StoreError> {
+        let run = self.get(run_id)?;
+        let data_json = serde_json::to_string(checkpoint)?;
+        let mut conn = self.conn.lock().expect("run store lock");
+        let tx = conn.transaction()?;
+        let changed = if let Some(expected) = expected {
+            tx.execute(
+                "UPDATE compaction_checkpoints SET run_id=?2,data_json=?3,updated_at=?4 WHERE session_id=?1 AND data_json=?5",
+                params![
+                    checkpoint.session_id,
+                    run_id,
+                    data_json,
+                    now_millis(),
+                    serde_json::to_string(expected)?
+                ],
+            )?
+        } else {
+            tx.execute(
+                "INSERT INTO compaction_checkpoints(session_id,run_id,data_json,updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_id) DO NOTHING",
+                params![checkpoint.session_id, run_id, data_json, now_millis()],
+            )?
+        };
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        insert_journal_tx(
+            &tx,
+            &run,
+            NewJournalEntry::timeline("context.compacted", event_payload),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn checkpoint(
         &self,
         session_id: &str,
@@ -807,7 +863,7 @@ fn run_by_column(
     value: &str,
 ) -> Result<Option<RunRecord>, StoreError> {
     let sql = format!(
-        "SELECT id, command_id, request_json, status, result_json, created_at, updated_at, provider_snapshot_json FROM runs WHERE {column} = ?1"
+        "SELECT id, command_id, request_json, status, result_json, created_at, updated_at, provider_snapshot_json, model_profile_json FROM runs WHERE {column} = ?1"
     );
     Ok(conn.query_row(&sql, [value], run_from_row).optional()?)
 }
@@ -828,6 +884,11 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
             .get::<_, Option<String>>(7)?
             .map(|value| parse_json_column(7, &value))
             .transpose()?,
+        model_profile: row
+            .get::<_, Option<String>>(8)?
+            .map(|value| parse_json_column(8, &value))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 fn parse_json_column<T: serde::de::DeserializeOwned>(
@@ -873,6 +934,7 @@ mod tests {
                 ..Default::default()
             },
             provider_snapshot: None,
+            model_profile: Default::default(),
             status: "accepted".into(),
             result: None,
             created_at: 1,
@@ -984,6 +1046,58 @@ mod tests {
         store.delete_checkpoint("session-1").unwrap();
         assert!(store.checkpoint("session-1").unwrap().is_none());
     }
+    #[test]
+    fn checkpoint_finalize_is_conditional_and_emits_event_once() {
+        let store = SqliteRunStore::in_memory().unwrap();
+        let mut record = run("checkpoint-race");
+        record.request.external_session_id = "session-1".into();
+        record.request.external_turn_id = "turn-1".into();
+        store.create_run(&record).unwrap();
+        let original = agent_core::AgentCheckpoint {
+            session_id: "session-1".into(),
+            turn_id: "turn-1".into(),
+            summary: "original".into(),
+            turn_count: 1,
+            ..Default::default()
+        };
+        store.save_checkpoint("run-1", &original).unwrap();
+        let newer = agent_core::AgentCheckpoint {
+            summary: "newer".into(),
+            turn_count: 2,
+            ..original.clone()
+        };
+        assert!(store
+            .finalize_checkpoint(
+                "run-1",
+                &newer,
+                Some(&original),
+                json!({"turnsCompacted":1})
+            )
+            .unwrap());
+        let stale = agent_core::AgentCheckpoint {
+            summary: "stale".into(),
+            ..original.clone()
+        };
+        assert!(!store
+            .finalize_checkpoint(
+                "run-1",
+                &stale,
+                Some(&original),
+                json!({"turnsCompacted":99})
+            )
+            .unwrap());
+        assert_eq!(store.checkpoint("session-1").unwrap(), Some(newer));
+        assert_eq!(
+            store
+                .journal("run-1", 0)
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == "context.compacted")
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn recovery_resolves_product_child_turn_id_to_run_id() {
         use agent_runtime::recovery::RecoveryStore;
