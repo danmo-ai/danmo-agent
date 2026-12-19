@@ -1,7 +1,6 @@
-//! Migration trace types and exact differential checks.
+//! Turn trace types and exact regression comparisons.
 //!
-//! This is not a replacement Agent Loop. It exists to prevent a simplified
-//! state machine from being switched in without behavioral proof.
+//! Used by runtime fixture tests to compare recorded and expected behavior.
 
 mod context;
 mod history;

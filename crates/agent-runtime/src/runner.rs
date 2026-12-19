@@ -1974,7 +1974,7 @@ fn assistant_has_pinned_tools(message: &Message, names: &BTreeMap<String, String
     false
 }
 
-fn go_value_string(value: &Value) -> String {
+fn tool_value_string(value: &Value) -> String {
     match value {
         Value::Null => "<nil>".into(),
         Value::Bool(value) => value.to_string(),
@@ -1983,7 +1983,7 @@ fn go_value_string(value: &Value) -> String {
         Value::Array(items) => {
             let inner = items
                 .iter()
-                .map(go_value_string)
+                .map(tool_value_string)
                 .collect::<Vec<_>>()
                 .join(" ");
             format!("[{inner}]")
@@ -1991,7 +1991,7 @@ fn go_value_string(value: &Value) -> String {
         Value::Object(map) => {
             let inner = map
                 .iter()
-                .map(|(key, value)| format!("{key}:{}", go_value_string(value)))
+                .map(|(key, value)| format!("{key}:{}", tool_value_string(value)))
                 .collect::<Vec<_>>()
                 .join(" ");
             format!("map[{inner}]")
@@ -2009,7 +2009,7 @@ fn tool_input_key(arguments: &Value) -> String {
     for key in keys {
         out.push_str(key);
         out.push('=');
-        out.push_str(&go_value_string(&map[key]));
+        out.push_str(&tool_value_string(&map[key]));
         out.push(',');
     }
     out
@@ -2381,7 +2381,7 @@ fn text_content_len(message: &Message) -> usize {
         .sum()
 }
 
-fn go_role_str(role: &Role) -> &'static str {
+fn role_str(role: &Role) -> &'static str {
     match role {
         Role::System => "system",
         Role::Developer => "developer",
@@ -2394,7 +2394,7 @@ fn go_role_str(role: &Role) -> &'static str {
 fn estimate_turn_tokens(messages: &[Message]) -> u64 {
     let mut total: u64 = 0;
     for message in messages {
-        let mut tokens = (go_role_str(&message.role).len()
+        let mut tokens = (role_str(&message.role).len()
             + text_content_len(message)
             + message.name.as_deref().unwrap_or("").len()
             + message.tool_call_id.as_deref().unwrap_or("").len()) as u64
@@ -2639,7 +2639,7 @@ mod extended_compaction_tests {
     }
 
     #[test]
-    fn limit_tool_output_uses_go_truncation_marker_and_utf8_boundary() {
+    fn limit_tool_output_uses_truncation_marker_and_utf8_boundary() {
         assert_eq!(
             limit_tool_output("abcdefghij", 5),
             "abcde\n...[truncated, 10 total chars]"

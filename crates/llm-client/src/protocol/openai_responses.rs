@@ -272,7 +272,7 @@ fn encode_message(message: &Message, _dialect: &DialectSpec, input: &mut Vec<Val
                     }));
                 }
                 for call in &message.tool_calls {
-                    let arguments = crate::protocol::go_json_string(&call.arguments);
+                    let arguments = crate::protocol::compact_json_string(&call.arguments);
                     input.push(json!({ "type": "function_call", "call_id": call.id, "name": call.name, "arguments": arguments }));
                 }
             }

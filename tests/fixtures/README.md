@@ -1,6 +1,6 @@
 # Loop regression fixtures
 
-确定性的 `TurnRunner` 回归夹具，由 `crates/agent-runtime/src/trace.rs` 加载，逐字段比较模型输入、事件类型/顺序/payload、Turn Log 和终态。最初从已冻结的 Go 实现录制，现在由 Rust 行为维护。
+确定性的 `TurnRunner` 回归夹具，由 `crates/agent-runtime/src/trace.rs` 加载，逐字段比较模型输入、事件类型/顺序/payload、Turn Log 和终态。夹具由 Rust 行为维护。
 
 ## Fixtures
 

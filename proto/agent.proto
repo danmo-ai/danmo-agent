@@ -1,6 +1,5 @@
 syntax = "proto3";
 package danmo.agent.v1;
-option go_package = "danmo-work/core/adapter/llm/agentpb";
 
 // Legacy unary host-side executor; new cross-language hosts use ToolBridge.
 service ToolExecutor {

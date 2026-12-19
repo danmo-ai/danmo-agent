@@ -14,20 +14,19 @@ isProject: false
 
 ## 复核
 
-对照当前工作区（`9fd2f93`，唯一未提交 diff 是 [docs/database-split.md](docs/database-split.md)）。Rust crate 与上次审阅的结构相同，方案目标不改。文档更新的是 danmo-work 产品迁移进度，不是循环边界：REST 差分记为 515 项，自动化差分 23 项，`/config` 与 Search APIKey 标为已迁移，并写入 Linux Landlock / Windows win-token。这些实现不在本仓库的 crate 里，仍然不要拉进循环。
+对照当前工作区（`9fd2f93`，唯一未提交 diff 是 [docs/database-split.md](docs/database-split.md)）。Rust crate 与上次审阅的结构相同，方案目标不改。文档更新的是 danmo-work 产品迁移进度，不是循环边界。这些实现不在本仓库的 crate 里，仍然不要拉进循环。
 
 需要修正的一处事实：[crates/agent/src/lib.rs](crates/agent/src/lib.rs) 的 `retained_resume_history` 在同一 `external_session_id` 已有多次 Run，或宿主没带 history 时，已经从本仓库 `turn_log` 按 checkpoint 游标装载。`SubmitRun.history` 只在「该会话还只有这一次 Run 且 history 非空」时覆盖内部日志。收口是去掉这个单轮回退，不是从零再做一次历史装载。
 
 以下缺口仍在，行号以当前文件为准：
 
 - [crates/agent-runtime/src/runner.rs](crates/agent-runtime/src/runner.rs) 仍按名字特判 `ask_user`（约 830、1475 行）和 `read_skill`（约 1703 行）。
-- [crates/agent-runtime/src/prompt.rs](crates/agent-runtime/src/prompt.rs) 仍是从 Go `prompt_builder.go` 生成的产品提示词。
+- [crates/agent-runtime/src/prompt.rs](crates/agent-runtime/src/prompt.rs) 仍是产品提示词模板。
 - [crates/agent-core/src/run.rs](crates/agent-core/src/run.rs) 的 `SubmitRun` 仍带 `project_id`、`plan_mode`、`history`、`checkpoint_todos`、`checkpoint_file_changes`。`RunTrace` 仍在 `agent-core`。
 - `EmbeddedAgent::new` 仍只接受 `SqliteRunStore`。`publish_event` 与 `generate_title` 仍在门面。委派恢复仍匹配 `delegate.started` 和 `agent_mode == "subagent"`。
 - [crates/agent-store/src/lib.rs](crates/agent-store/src/lib.rs) 的 `append_event` 与 outbox 同事务；`append_turn_log` 另开事务。模型和界面仍可能只修好一边。
 - [crates/agent-tool-registry/src/lib.rs](crates/agent-tool-registry/src/lib.rs) 仍要求 `executor_url`，并依赖 reqwest / tonic。`CODE_GRAPH_SERVER_ID` 仍在 [crates/agent-mcp/src/lib.rs](crates/agent-mcp/src/lib.rs)。
 - [crates/agent-provider/Cargo.toml](crates/agent-provider/Cargo.toml) 仍依赖门面 crate `danmo-agent`。
-- [docs/database-split.md](docs/database-split.md) 第 6 节仍把产品 Turn Log 写成 work 的权威，并写「迁移期 Go Turn Log 仍是生产真相」。[README.md](README.md) 仍写 Go Loop 未切流、8 个 fixture 归零；parity 文档写 16 个。三份文档互相打架。
 
 ## 边界
 
@@ -135,17 +134,17 @@ Agent::builder()
 
 会话 API 保持：`submit` 持久化接受后返回 `run_id`，相同 `command_id` 且请求一致则返回同一 Run，冲突报错；`subscribe(run_id, after_seq)`；`wait_result` 重启后仍可读；`turn_log(run_id)` 只读；`cancel` / `resume` / `recover_running` 走同一条路径。关闭任意 `publish_event`。`generate_title` 移出循环 API，宿主用自己的一次性 `ChatProvider` 调用。
 
-danmo-work 是第一组适配器：模型工厂、产品工具、技能、指令包、审批 UI、对 Turn Log 的只读投影。可以放在本仓库的可选 crate，也可以放在 danmo-work。无论放哪，runner 都不引用它们。现有 Go 差分由这组适配器的测试守住。
+danmo-work 是第一组适配器：模型工厂、产品工具、技能、指令包、审批 UI、对 Turn Log 的只读投影。可以放在本仓库的可选 crate，也可以放在 danmo-work。无论放哪，runner 都不引用它们。这组适配器由测试守住。
 
 ## 落地顺序
 
 每一步之后，无 danmo-work 的测试都能从 `submit` 跑到终态，并且 Turn Log 可独立恢复下一步模型输入。Work 适配器测试继续守住现有提示词、事件投影和日志形状。未归零的缺口在本仓库补，不挪到宿主。
 
-1. 写 [docs/embed-sdk-boundary.md](docs/embed-sdk-boundary.md)，内容就是本方案。README 只加索引，并改掉「8 个 fixture / Go 仍是生产真相」与 parity 文档、database-split 不一致的句子。database-split 第 6 节改为：权威 Turn Log 在 agent.db，由循环单写；work 只保存只读投影。第 13 节的产品迁移清单不再当作本仓库边界。
+1. 写 [docs/embed-sdk-boundary.md](docs/embed-sdk-boundary.md)，内容就是本方案。README 只加索引，并保持与 database-split 一致：权威 Turn Log 在 agent.db，由循环单写；work 只保存只读投影。
 2. 端口下沉。`RunProviderFactory` 与 `RunStore` 归循环端口。`agent-provider` 只依赖端口。`RunTrace` 移出 `agent-core`。
 3. 注册标记替换工具名。产品提示词移到指令适配器。`generate_title` 和任意 `publish_event` 离开循环 API。
 4. Turn Log 单写者收口。需要同时出现的日志条目和事件同事务提交。去掉 `retained_resume_history` 里单轮宿主 history 回退。跨 Run 历史继续按 `external_session_id` 从本仓库日志和 checkpoint 装载。导出 JSONL 留在本仓库。宿主投影改为只读。
 5. 同进程工具注册去掉 tonic 和 `executor_url`。远程执行放进 ToolBridge 适配器。
 6. 在 `agent-runtime` 内补完委派、审批失败、soft-steer 时机、取消竞态和崩溃恢复，用 fixture 归零。
 
-不把渠道、浏览器、沙箱、Office 拉回本仓库。不把循环改成必须连接 agentd。不增加 Step API。不在未归零场景上宣布已经替换 Go 生产循环。
+不把渠道、浏览器、沙箱、Office 拉回本仓库。不把循环改成必须连接 agentd。不增加 Step API。不在未归零场景上宣布已经完成生产循环替换。

@@ -64,7 +64,7 @@ fn sorted_json_value(value: &Value) -> Value {
 }
 
 /// Canonical JSON (sorted object keys, compact, HTML escaped).
-pub(crate) fn go_json_string(value: &Value) -> String {
+pub(crate) fn compact_json_string(value: &Value) -> String {
     sorted_json_value(value)
         .to_string()
         .replace('<', "\\u003c")

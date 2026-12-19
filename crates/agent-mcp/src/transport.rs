@@ -760,7 +760,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn work_dir_and_url_normalization_match_go_behavior() {
+    fn work_dir_and_url_normalization_behavior() {
         let args = apply_work_dir(
             vec![
                 "mcp".into(),

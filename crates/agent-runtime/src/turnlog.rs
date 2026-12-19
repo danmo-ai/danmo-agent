@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_tool_call_and_incomplete_listing_match_go() {
+    fn legacy_tool_call_and_incomplete_listing() {
         let entries = vec![
             json!({"type":"user","data":{"content":"go"}}),
             json!({"type":"tool_call","data":{"call_id":"legacy","name":"read_file","input":{"path":"a"}}}),

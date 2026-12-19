@@ -85,14 +85,17 @@ impl ChatProvider for TraceChatProvider {
                 .unwrap_or_else(|| Ok(Self::text("done")))
         };
         let (mut response, error) = match &result {
-            Ok(response) => (go_response(response), String::new()),
-            Err(error) => (go_response(&ChatResponse::default()), error.to_string()),
+            Ok(response) => (fixture_response(response), String::new()),
+            Err(error) => (
+                fixture_response(&ChatResponse::default()),
+                error.to_string(),
+            ),
         };
         if !error.is_empty() {
             response["Done"] = json!(false);
         }
         let exchange = TraceExchange {
-            request: go_request(
+            request: fixture_request(
                 "mock/model",
                 &request,
                 &self.high_risk_tools.lock().unwrap(),
@@ -333,21 +336,21 @@ pub async fn run_fixture_scenario(
     })
 }
 
-fn go_request(model: &str, request: &ChatRequest, high_risk_tools: &[String]) -> Value {
+fn fixture_request(model: &str, request: &ChatRequest, high_risk_tools: &[String]) -> Value {
     json!({
         "Model":model,
-        "Messages":request.messages.iter().map(go_message).collect::<Vec<_>>(),
-        "Tools":request.tools.iter().map(|tool| go_tool(tool, high_risk_tools.contains(&tool.name))).collect::<Vec<_>>(),
-        "ToolChoice":go_tool_choice(request.tool_choice.as_ref()),
+        "Messages":request.messages.iter().map(fixture_message).collect::<Vec<_>>(),
+        "Tools":request.tools.iter().map(|tool| fixture_tool(tool, high_risk_tools.contains(&tool.name))).collect::<Vec<_>>(),
+        "ToolChoice":fixture_tool_choice(request.tool_choice.as_ref()),
         "GenParams":Value::Null,
     })
 }
-fn go_message(message: &Message) -> Value {
+fn fixture_message(message: &Message) -> Value {
     json!({
-        "Role":go_role(&message.role),
+        "Role":fixture_role(&message.role),
         "Content":message.text_content(),
-        "Parts":go_image_parts(message),
-        "ToolCalls":if !message.tool_calls.is_empty() { Value::Array(message.tool_calls.iter().map(go_tool_call).collect()) } else if message.text_content().starts_with("<turn-context>") { Value::Null } else { Value::Array(vec![]) },
+        "Parts":fixture_image_parts(message),
+        "ToolCalls":if !message.tool_calls.is_empty() { Value::Array(message.tool_calls.iter().map(fixture_tool_call).collect()) } else if message.text_content().starts_with("<turn-context>") { Value::Null } else { Value::Array(vec![]) },
         "ToolCallID":message.tool_call_id.clone().unwrap_or_default(),
         "Name":message.name.clone().unwrap_or_default(),
         "ReasoningContent":message.reasoning.as_ref().and_then(|reasoning| reasoning.text.clone()).unwrap_or_default(),
@@ -355,7 +358,7 @@ fn go_message(message: &Message) -> Value {
         "ReasoningRedacted":message.reasoning.as_ref().and_then(|reasoning| reasoning.redacted.clone()).unwrap_or_default(),
     })
 }
-fn go_image_parts(message: &Message) -> Value {
+fn fixture_image_parts(message: &Message) -> Value {
     let parts: Vec<Value> = message
         .content
         .iter()
@@ -377,7 +380,7 @@ fn go_image_parts(message: &Message) -> Value {
         Value::Array(parts)
     }
 }
-fn go_role(role: &Role) -> &'static str {
+fn fixture_role(role: &Role) -> &'static str {
     match role {
         Role::System => "system",
         Role::Developer => "developer",
@@ -386,13 +389,13 @@ fn go_role(role: &Role) -> &'static str {
         Role::Tool => "tool",
     }
 }
-fn go_tool(tool: &Tool, high_risk: bool) -> Value {
+fn fixture_tool(tool: &Tool, high_risk: bool) -> Value {
     json!({"name":tool.name,"description":tool.description.clone().unwrap_or_default(),"parameters":tool.parameters,"riskLevel":if high_risk { "high" } else { "low" }})
 }
-fn go_tool_call(call: &ToolCall) -> Value {
+fn fixture_tool_call(call: &ToolCall) -> Value {
     json!({"ID":call.id,"Name":call.name,"Arguments":call.arguments,"RepairedFrom":call.repaired_from.clone().unwrap_or_default()})
 }
-fn go_tool_choice(choice: Option<&ToolChoice>) -> &'static str {
+fn fixture_tool_choice(choice: Option<&ToolChoice>) -> &'static str {
     match choice {
         None | Some(ToolChoice::Auto) => "",
         Some(ToolChoice::None) => "none",
@@ -400,19 +403,19 @@ fn go_tool_choice(choice: Option<&ToolChoice>) -> &'static str {
         Some(ToolChoice::Named(_)) => "named",
     }
 }
-fn go_response(response: &ChatResponse) -> Value {
+fn fixture_response(response: &ChatResponse) -> Value {
     json!({
         "Content":response.content,
         "ReasoningContent":response.reasoning,
         "ReasoningSignature":response.reasoning_signature.clone().unwrap_or_default(),
         "ReasoningRedacted":response.redacted_reasoning.clone().unwrap_or_default(),
-        "ToolCalls":if response.tool_calls.is_empty() { Value::Null } else { response.tool_calls.iter().map(go_tool_call).collect() },
-        "Usage":response.usage.as_ref().map(go_usage).unwrap_or(Value::Null),
+        "ToolCalls":if response.tool_calls.is_empty() { Value::Null } else { response.tool_calls.iter().map(fixture_tool_call).collect() },
+        "Usage":response.usage.as_ref().map(fixture_usage).unwrap_or(Value::Null),
         "Done":response.tool_calls.is_empty(),
         "EffectiveParameters":Value::Null,
     })
 }
-fn go_usage(usage: &Usage) -> Value {
+fn fixture_usage(usage: &Usage) -> Value {
     json!({
         "PromptTokens":usage.input_tokens,"CompletionTokens":usage.output_tokens,"TotalTokens":usage.total_tokens,
         "CacheReadTokens":usage.cache_read_tokens,"CacheCreationTokens":usage.cache_write_tokens,
@@ -426,7 +429,7 @@ mod tests {
     use agent_core::diff;
 
     #[tokio::test]
-    async fn parallel_tools_match_go_fixture() {
+    async fn parallel_tools_match_fixture() {
         let trace = run_fixture(
             vec![
                 TraceChatProvider::parallel_tool_calls(&[
@@ -468,7 +471,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_matches_go_fixture() {
+    async fn cancellation_matches_fixture() {
         let trace = run_fixture(
             vec![TraceChatProvider::tool_call("tool_wait-id", "tool_wait")],
             vec![TraceToolHandler {
@@ -497,7 +500,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_matches_go_fixture() {
+    async fn approval_matches_fixture() {
         let trace = run_fixture(
             vec![
                 TraceChatProvider::tool_call("risky_tool-id", "risky_tool"),
@@ -528,7 +531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_matches_go_fixture() {
+    async fn compaction_matches_fixture() {
         let trace = run_fixture(
             vec![
                 TraceChatProvider::tool_call("long_tool_one-id", "long_tool_one"),
@@ -574,7 +577,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doom_loop_matches_go_fixture() {
+    async fn doom_loop_matches_fixture() {
         let trace = run_fixture(
             vec![
                 TraceChatProvider::tool_call("loop_tool-id", "loop_tool"),
@@ -602,7 +605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soft_steer_matches_go_fixture() {
+    async fn soft_steer_matches_fixture() {
         let trace = run_fixture_scenario(
             vec![
                 Ok(TraceChatProvider::text("initial")),
@@ -630,7 +633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llm_failure_retry_matches_go_fixture() {
+    async fn llm_failure_retry_matches_fixture() {
         let trace = run_fixture_scenario(
             vec![
                 Err(RunError::Llm("temporary llm failure".into())),
@@ -660,7 +663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_tool_matches_go_fixture() {
+    async fn unknown_tool_matches_fixture() {
         let trace = run_fixture(
             vec![
                 TraceChatProvider::tool_call("missing_tool-id", "missing_tool"),
@@ -766,7 +769,7 @@ mod tests {
         }));
     }
     #[tokio::test]
-    async fn approval_rejection_matches_go_fixture() {
+    async fn approval_rejection_matches_fixture() {
         let trace = run_fixture_scenario(
             vec![
                 Ok(TraceChatProvider::tool_call("risky_tool-id", "risky_tool")),
@@ -799,7 +802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ask_user_serial_ordering_matches_go_fixture() {
+    async fn ask_user_serial_ordering_matches_fixture() {
         let trace = run_fixture(
             vec![
                 TraceChatProvider::parallel_tool_calls(&[
@@ -837,7 +840,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_panic_matches_go_fixture() {
+    async fn tool_panic_matches_fixture() {
         let trace = run_fixture(
             vec![
                 TraceChatProvider::tool_call("panic_tool-id", "panic_tool"),
@@ -868,7 +871,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alternating_doom_matches_go_fixture() {
+    async fn alternating_doom_matches_fixture() {
         let responses = (0..8)
             .map(|index| {
                 if index % 2 == 0 {
@@ -906,7 +909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doom_batch_cancellation_matches_go_fixture() {
+    async fn doom_batch_cancellation_matches_fixture() {
         let trace = run_fixture(
             vec![
                 TraceChatProvider::tool_call("loop_tool-id", "loop_tool"),
@@ -1673,7 +1676,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_steps_matches_go_fixture() {
+    async fn max_steps_matches_fixture() {
         let trace = run_fixture(
             vec![TraceChatProvider::text("final response")],
             vec![],

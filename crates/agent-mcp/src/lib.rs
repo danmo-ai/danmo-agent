@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn exposed_names_match_go_sanitization() {
+    fn exposed_names_sanitization() {
         assert_eq!(
             exposed_tool_name("My Server!", "do.thing"),
             "mcp_my_server_do_thing"

@@ -1,4 +1,4 @@
-// Generated from danmo-work/core/runtime/prompt_builder.go raw string blocks.
+// Product system prompt blocks.
 
 pub const ASK_USER_POLICY: &str = r##"<ask-user-policy>
 When you need clarification, a decision, missing inputs, or approval before proceeding, you MUST call the ask_user tool. Do NOT ask the user in a plain assistant message — that ends the turn without waiting for an answer.
@@ -296,7 +296,7 @@ mod tests {
     use agent_core::SkillDescriptor;
 
     #[test]
-    fn skill_metadata_matches_go_order_and_xml_escaping() {
+    fn skill_metadata_order_and_xml_escaping() {
         let metadata = build_skill_metadata(&[
             SkillDescriptor {
                 id: "zeta".into(),

@@ -149,7 +149,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn checkpoint_json_matches_go_omitempty_shape() {
+    fn checkpoint_json_omitempty_shape() {
         let checkpoint = AgentCheckpoint {
             session_id: "session-1".into(),
             turn_id: "turn-1".into(),

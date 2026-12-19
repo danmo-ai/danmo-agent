@@ -372,7 +372,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serialize_matches_go_shape_and_truncates_utf8() {
+    fn serialize_shape_and_truncates_utf8() {
         let messages = vec![
             AgentMessage {
                 role: "user".into(),

@@ -451,7 +451,7 @@ Compaction uses the frozen provider to write a handoff summary, keeps recent tur
 
 `danmo-work` owns the models.dev v2 provider/model catalog, sync cache, provider connections, enabled models, generation defaults, SecretStore, and native settings API. It builds model clients with `llm-client` and implements `ChatProvider`. The agent never reads Work databases or scans Work configuration. See [docs/database-split.md](docs/database-split.md) and [docs/embed-sdk-boundary.md](docs/embed-sdk-boundary.md).
 
-See [docs/agent-loop.md](docs/agent-loop.md) for the loop, Turn Log, cancellation and crash-recovery design. The Go version is frozen; only the Rust implementation is maintained.
+See [docs/agent-loop.md](docs/agent-loop.md) for the loop, Turn Log, cancellation and crash-recovery design.
 
 ## Verification
 

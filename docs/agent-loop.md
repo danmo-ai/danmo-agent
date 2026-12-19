@@ -1,6 +1,6 @@
 # Agent Loop / Turn Log / 恢复
 
-Rust 实现是唯一维护的版本；Go 版本已冻结，不再作为差分 oracle 或设计约束。
+Rust 实现是唯一维护的版本。
 
 ## Loop（`agent-runtime::TurnRunner`）
 

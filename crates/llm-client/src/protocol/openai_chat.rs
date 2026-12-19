@@ -301,7 +301,7 @@ fn encode_message(message: &Message, dialect: &DialectSpec) -> Value {
     }
     if !message.tool_calls.is_empty() {
         output.insert("tool_calls".into(), Value::Array(message.tool_calls.iter().map(|call| {
-            let arguments = crate::protocol::go_json_string(&call.arguments);
+            let arguments = crate::protocol::compact_json_string(&call.arguments);
             json!({ "id": call.id, "type": "function", "function": { "name": call.name, "arguments": arguments } })
         }).collect()));
     }

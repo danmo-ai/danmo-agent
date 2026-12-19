@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fuzzy_edit_and_missing_file_suggestions_match_go() {
+    async fn fuzzy_edit_and_missing_file_suggestions() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::write(root.join("note.txt"), "alpha\n    beta gamma\ndelta\n").unwrap();

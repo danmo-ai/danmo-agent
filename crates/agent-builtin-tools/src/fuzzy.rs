@@ -385,7 +385,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_indent_and_whitespace_replacements_match_go() {
+    fn exact_indent_and_whitespace_replacements() {
         let content = "fn main() {\n    let x = 1;\n}\n";
         let (result, count) =
             apply_string_replace("a.rs", content, "let   x = 1;", "    let x = 2;", false).unwrap();

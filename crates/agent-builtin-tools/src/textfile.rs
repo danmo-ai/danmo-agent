@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_and_encode_text_files_match_go() {
+    fn decode_and_encode_text_files() {
         let (text, meta) = decode_text_file(b"hello\nworld\n").unwrap();
         assert_eq!(text, "hello\nworld\n");
         assert_eq!(meta.encoding, TextEncoding::Utf8);
@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn encoding_notes_match_go() {
+    fn encoding_notes() {
         assert_eq!(
             encoding_note(&TextFileMeta {
                 encoding: TextEncoding::Utf8,
