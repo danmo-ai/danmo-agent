@@ -108,6 +108,12 @@ pub struct RunConfig {
     pub tool_timeout: Option<Duration>,
     /// How long a permission prompt may stay unanswered before it is rejected.
     pub approval_timeout: Option<Duration>,
+    /// Execution attempts (first run plus resumes) before startup recovery
+    /// gives up on a run instead of resuming it into another crash.
+    pub max_run_attempts: u32,
+    /// Ownership lease an executing process keeps renewing; recovery in
+    /// another process only takes over runs whose lease has expired.
+    pub run_lease_ttl: Duration,
 }
 impl Default for RunConfig {
     fn default() -> Self {
@@ -130,6 +136,8 @@ impl Default for RunConfig {
             llm_call_timeout: None,
             tool_timeout: None,
             approval_timeout: None,
+            max_run_attempts: 3,
+            run_lease_ttl: Duration::from_secs(30),
         }
     }
 }

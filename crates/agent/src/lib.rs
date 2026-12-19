@@ -151,6 +151,7 @@ struct Inner {
     active_sessions: dashmap::DashSet<String>,
     executing: dashmap::DashSet<String>,
     notifications: tokio::sync::watch::Sender<u64>,
+    owner_id: String,
 }
 
 impl EmbeddedAgent {
@@ -183,6 +184,7 @@ impl EmbeddedAgent {
                 active_sessions: dashmap::DashSet::new(),
                 executing: dashmap::DashSet::new(),
                 notifications,
+                owner_id: uuid::Uuid::new_v4().to_string(),
             }),
         }
     }
@@ -337,6 +339,7 @@ impl EmbeddedAgent {
             .active
             .insert(record.id.clone(), cancellation.clone());
         self.inner.executing.insert(record.id.clone());
+        self.claim(&record.id)?;
         let agent = self.clone();
         let task_record = record.clone();
         self.spawn_supervised(record.id.clone(), async move {
@@ -690,6 +693,7 @@ impl EmbeddedAgent {
             .active
             .insert(run_id.into(), cancellation.clone());
         self.inner.executing.insert(run_id.into());
+        self.claim(run_id)?;
         let agent = self.clone();
         let task_record = record.clone();
         self.spawn_supervised(run_id.to_string(), async move {
@@ -707,8 +711,21 @@ impl EmbeddedAgent {
         Ok(accepted(record))
     }
 
+    /// Takes over runs whose executor is gone. Runs this instance is driving,
+    /// and runs another process still holds a live lease on, are left alone.
     pub async fn recover_running(&self) -> Result<usize, AgentError> {
-        let candidates = self.inner.store.running()?;
+        let now = now_millis();
+        let mut owned_elsewhere = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for run in self.inner.store.running()? {
+            let lease = self.inner.store.lease(&run.id)?;
+            let live_elsewhere = lease.is_live(now) && lease.owner_id != self.inner.owner_id;
+            if self.inner.active.contains_key(&run.id) || live_elsewhere {
+                owned_elsewhere.insert(run.id.clone());
+            } else {
+                candidates.push(run);
+            }
+        }
         let errors = Arc::new(Mutex::new(vec![]));
         let stream = Arc::new(StoreEventSink {
             store: self.inner.store.clone(),
@@ -716,7 +733,10 @@ impl EmbeddedAgent {
             errors: errors.clone(),
         });
         let manager = RecoveryManager {
-            store: self.inner.store.clone(),
+            store: Arc::new(LeaseAwareRecoveryStore {
+                inner: self.inner.store.clone(),
+                owned_elsewhere,
+            }),
             stream,
             resume: Some(Arc::new(EmbeddedResumeHandler {
                 agent: self.clone(),
@@ -1137,9 +1157,17 @@ impl EmbeddedAgent {
         task: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         let supervisor = self.clone();
-        let handle = tokio::spawn(task);
+        let mut handle = tokio::spawn(task);
         tokio::spawn(async move {
-            let Err(error) = handle.await else {
+            let ttl = supervisor.run_config().run_lease_ttl;
+            let renew_every = (ttl / 3).max(std::time::Duration::from_millis(10));
+            let joined = loop {
+                tokio::select! {
+                    joined = &mut handle => break joined,
+                    _ = tokio::time::sleep(renew_every) => supervisor.renew(&run_id),
+                }
+            };
+            let Err(error) = joined else {
                 return;
             };
             let message = if error.is_panic() {
@@ -1156,6 +1184,32 @@ impl EmbeddedAgent {
             tracing::error!(%run_id, %message, "run task ended abnormally");
             supervisor.fail_abandoned_run(run_id, message);
         });
+    }
+
+    fn lease_deadline(&self) -> u64 {
+        now_millis() + self.run_config().run_lease_ttl.as_millis() as u64
+    }
+
+    fn claim(&self, run_id: &str) -> Result<agent_store::RunLease, AgentError> {
+        let claimed = self
+            .inner
+            .store
+            .claim_run(run_id, &self.inner.owner_id, self.lease_deadline());
+        if claimed.is_err() {
+            self.inner.active.remove(run_id);
+            self.inner.executing.remove(run_id);
+        }
+        Ok(claimed?)
+    }
+
+    fn renew(&self, run_id: &str) {
+        if let Err(error) =
+            self.inner
+                .store
+                .renew_lease(run_id, &self.inner.owner_id, self.lease_deadline())
+        {
+            tracing::warn!(%error, %run_id, "failed to renew run lease");
+        }
     }
 
     fn fail_abandoned_run(&self, run_id: String, message: String) {
@@ -1503,11 +1557,95 @@ struct EmbeddedResumeHandler {
 #[async_trait]
 impl ResumeHandler for EmbeddedResumeHandler {
     async fn resume(&self, _session_id: &str, turn_id: &str) -> Result<(), RunError> {
+        let max_attempts = self.agent.run_config().max_run_attempts;
+        let lease = self
+            .agent
+            .inner
+            .store
+            .lease(turn_id)
+            .map_err(|error| RunError::Tool(error.to_string()))?;
+        if max_attempts > 0 && lease.attempt >= max_attempts {
+            let summary = format!(
+                "abandoned after {} attempts (process restarted each time)",
+                lease.attempt
+            );
+            self.agent
+                .fail_abandoned_run(turn_id.to_string(), summary.clone());
+            return Err(RunError::Tool(summary));
+        }
         self.agent
             .resume(turn_id)
             .await
             .map(|_| ())
             .map_err(|error| RunError::Tool(error.to_string()))
+    }
+}
+
+/// Startup recovery view that hides runs some live executor still owns, so
+/// their tool pairs are not closed and they are not resumed a second time.
+struct LeaseAwareRecoveryStore {
+    inner: Arc<SqliteRunStore>,
+    owned_elsewhere: BTreeSet<String>,
+}
+impl agent_runtime::recovery::RecoveryStore for LeaseAwareRecoveryStore {
+    fn turns_by_status(&self, status: &str) -> Vec<agent_runtime::recovery::TurnRecord> {
+        let turns = self.inner.turns_by_status(status);
+        if status == "running" {
+            return turns
+                .into_iter()
+                .filter(|turn| !self.owned_elsewhere.contains(&turn.id))
+                .collect();
+        }
+        turns
+    }
+    fn update_turn_status(&self, id: &str, status: &str) {
+        if !self.owned_elsewhere.contains(id) {
+            self.inner.update_turn_status(id, status);
+        }
+    }
+    fn pending_approvals(&self) -> Vec<agent_runtime::recovery::ApprovalRecord> {
+        self.inner
+            .pending_approvals()
+            .into_iter()
+            .filter(|approval| !self.owned_elsewhere.contains(&approval.turn_id))
+            .collect()
+    }
+    fn update_approval_status(&self, id: &str, status: &str) {
+        self.inner.update_approval_status(id, status);
+    }
+    fn turn_log_goal(&self, turn_id: &str) -> Option<String> {
+        self.inner.turn_log_goal(turn_id)
+    }
+    fn entries(&self, turn_id: &str) -> Vec<Value> {
+        self.inner.entries(turn_id)
+    }
+    fn settled_tool_results(&self, turn_id: &str) -> Vec<Value> {
+        agent_runtime::recovery::RecoveryStore::settled_tool_results(self.inner.as_ref(), turn_id)
+    }
+    fn append(&self, turn_id: &str, typ: &str, data: Value) {
+        agent_runtime::recovery::RecoveryStore::append(self.inner.as_ref(), turn_id, typ, data);
+    }
+    fn create_turn(&self, turn: agent_runtime::recovery::TurnRecord) {
+        if !self.owned_elsewhere.contains(&turn.id) {
+            self.inner.create_turn(turn);
+        }
+    }
+    fn end_turn(&self, id: &str, status: &str) {
+        if !self.owned_elsewhere.contains(id) {
+            self.inner.end_turn(id, status);
+        }
+    }
+    fn sessions(&self) -> Vec<agent_runtime::recovery::SessionRecord> {
+        self.inner.sessions()
+    }
+    fn session(&self, id: &str) -> Option<agent_runtime::recovery::SessionRecord> {
+        self.inner.session(id)
+    }
+    fn update_session_status(&self, id: &str, status: &str) {
+        self.inner.update_session_status(id, status);
+    }
+    fn resolve_turn_id(&self, turn_id: &str) -> String {
+        self.inner.resolve_turn_id(turn_id)
     }
 }
 
@@ -2992,5 +3130,65 @@ mod tests {
             ..request
         };
         agent.submit(next).await.expect("session reservation released");
+    }
+
+    fn crashed_run(store: &SqliteRunStore, id: &str, owner: &str, lease_until: u64, attempts: u32) {
+        idle_run(store, id, "running");
+        store
+            .append_visible_model(id, "user", &json!({"content":"goal"}))
+            .unwrap();
+        for _ in 0..attempts {
+            store.claim_run(id, owner, lease_until).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_leaves_live_leases_alone_and_takes_over_expired_ones() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let now = agent_store::now_millis();
+        crashed_run(&store, "run-live", "other-process", now + 60_000, 1);
+        crashed_run(&store, "run-dead", "other-process", now.saturating_sub(1), 1);
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::with_responses(vec![
+                    TraceChatProvider::text("resumed"),
+                ])),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert_eq!(agent.recover_running().await.unwrap(), 1);
+        let resumed = agent.wait_result("run-dead").await.unwrap();
+        assert_eq!(resumed.status, "completed");
+        assert_eq!(store.lease("run-dead").unwrap().attempt, 2);
+        let live = store.get("run-live").unwrap();
+        assert_eq!(live.status, "running");
+        assert!(live.result.is_none());
+        assert_eq!(store.lease("run-live").unwrap().attempt, 1);
+        assert_eq!(store.model_history("run-live").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_stops_resuming_a_run_that_keeps_crashing() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-crashy", "dead-process", 1, 3);
+        let provider = Arc::new(TraceChatProvider::default());
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        agent.recover_running().await.unwrap();
+        let result = store.get("run-crashy").unwrap().result.unwrap();
+        assert_eq!(result.status, "failed");
+        assert!(result.summary.contains("abandoned after 3 attempts"));
+        assert!(provider.exchanges().is_empty());
+        assert!(store
+            .journal("run-crashy", 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "turn.failed"));
     }
 }

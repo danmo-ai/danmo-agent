@@ -28,6 +28,20 @@ pub enum StoreError {
 
 const TOOL_SETTLED: &str = "tool.settled";
 
+/// Execution ownership of a run. A live lease means some process is still
+/// driving the run, so startup recovery must leave it alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLease {
+    pub owner_id: String,
+    pub lease_until: Option<u64>,
+    pub attempt: u32,
+}
+impl RunLease {
+    pub fn is_live(&self, now: u64) -> bool {
+        !self.owner_id.is_empty() && self.lease_until.is_some_and(|until| until > now)
+    }
+}
+
 pub struct SqliteRunStore {
     conn: Mutex<Connection>,
 }
@@ -145,6 +159,27 @@ impl SqliteRunStore {
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?1)",
             [now_millis()],
         )?;
+        let columns: Vec<String> = {
+            let mut statement = conn.prepare("PRAGMA table_info(runs)")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (column, ddl) in [
+            ("owner_id", "ALTER TABLE runs ADD COLUMN owner_id TEXT"),
+            ("lease_until", "ALTER TABLE runs ADD COLUMN lease_until INTEGER"),
+            (
+                "attempt",
+                "ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !columns.iter().any(|existing| existing == column) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, ?1)",
+            [now_millis()],
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -185,6 +220,74 @@ impl SqliteRunStore {
         let conn = self.conn();
         run_by_column(&conn, "command_id", command_id)
     }
+    /// Starts one execution attempt: the caller owns the run until
+    /// `lease_until` (epoch millis) unless it renews the lease.
+    pub fn claim_run(
+        &self,
+        run_id: &str,
+        owner_id: &str,
+        lease_until: u64,
+    ) -> Result<RunLease, StoreError> {
+        let run = self.get(run_id)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE runs SET owner_id = ?2, lease_until = ?3, attempt = attempt + 1 WHERE id = ?1",
+            params![run_id, owner_id, lease_until],
+        )?;
+        let attempt: u32 =
+            tx.query_row("SELECT attempt FROM runs WHERE id = ?1", [run_id], |row| {
+                row.get(0)
+            })?;
+        insert_journal_tx(
+            &tx,
+            &run,
+            NewJournalEntry {
+                kind: "run.attempt".into(),
+                payload: serde_json::json!({"attempt":attempt,"ownerId":owner_id}),
+                model: false,
+                timeline: false,
+            },
+        )?;
+        tx.commit()?;
+        Ok(RunLease {
+            owner_id: owner_id.into(),
+            lease_until: Some(lease_until),
+            attempt,
+        })
+    }
+
+    /// Extends the lease only while this owner still holds an unfinished run.
+    pub fn renew_lease(
+        &self,
+        run_id: &str,
+        owner_id: &str,
+        lease_until: u64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn().execute(
+            "UPDATE runs SET lease_until = ?3 WHERE id = ?1 AND owner_id = ?2 AND result_json IS NULL",
+            params![run_id, owner_id, lease_until],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn lease(&self, run_id: &str) -> Result<RunLease, StoreError> {
+        self.conn()
+            .query_row(
+                "SELECT COALESCE(owner_id, ''), lease_until, attempt FROM runs WHERE id = ?1",
+                [run_id],
+                |row| {
+                    Ok(RunLease {
+                        owner_id: row.get(0)?,
+                        lease_until: row.get(1)?,
+                        attempt: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(run_id.into()))
+    }
+
     /// Only an accepted run starts running; a cancel that already landed wins.
     pub fn mark_running(&self, run_id: &str) -> Result<bool, StoreError> {
         let conn = self.conn();
@@ -207,7 +310,7 @@ impl SqliteRunStore {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let changed = tx.execute(
-            "UPDATE runs SET status = 'cancelled', result_json = ?2, updated_at = ?3 WHERE id = ?1 AND result_json IS NULL",
+            "UPDATE runs SET status = 'cancelled', result_json = ?2, updated_at = ?3, lease_until = NULL WHERE id = ?1 AND result_json IS NULL",
             params![run_id, serde_json::to_string(result)?, now_millis()],
         )?;
         if changed == 0 {
@@ -221,7 +324,7 @@ impl SqliteRunStore {
     pub fn finish(&self, result: &RunResult) -> Result<(), StoreError> {
         let conn = self.conn();
         let changed = conn.execute(
-            "UPDATE runs SET status = ?2, result_json = ?3, updated_at = ?4 WHERE id = ?1 AND result_json IS NULL",
+            "UPDATE runs SET status = ?2, result_json = ?3, updated_at = ?4, lease_until = NULL WHERE id = ?1 AND result_json IS NULL",
             params![result.run_id, result.status, serde_json::to_string(result)?, now_millis()],
         )?;
         if changed == 0 {
