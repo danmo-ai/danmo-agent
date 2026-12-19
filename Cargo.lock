@@ -71,7 +71,6 @@ dependencies = [
  "async-trait",
  "futures",
  "llm-types",
- "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -86,13 +85,11 @@ name = "agent-store"
 version = "0.1.0"
 dependencies = [
  "agent-core",
- "agent-runtime",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
- "tracing",
 ]
 
 [[package]]

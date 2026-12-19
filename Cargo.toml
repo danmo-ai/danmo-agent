@@ -26,7 +26,6 @@ futures = "0.3"
 futures-core = "0.3"
 async-trait = "0.1"
 dashmap = "6"
-llm-client = { path = "crates/llm-client" }
 llm-types = { path = "crates/llm-types" }
 futures-util = "0.3"
 prost = "0.13"
@@ -36,13 +35,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 tonic = "0.12"
 tonic-build = "0.12"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 tempfile = "3"
