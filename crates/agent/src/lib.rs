@@ -336,6 +336,7 @@ impl EmbeddedAgent {
         self.inner
             .active
             .insert(record.id.clone(), cancellation.clone());
+        self.inner.executing.insert(record.id.clone());
         let agent = self.clone();
         let task_record = record.clone();
         tokio::spawn(async move {
@@ -618,16 +619,29 @@ impl EmbeddedAgent {
             if let Some(token) = self.inner.active.get(&run.id) {
                 token.cancel();
             }
-            self.inner.store.set_status(&run.id, "cancelled")?;
-            if !self.inner.executing.contains(&run.id) {
-                self.inner.store.append_ui_event(
+            if self.inner.executing.contains(&run.id) {
+                // The executing task observes the token and writes the result;
+                // the eager status keeps a late completion from resurrecting it.
+                self.inner.store.set_status(&run.id, "cancelled")?;
+            } else {
+                self.inner.store.cancel_idle_run(
                     &run.id,
-                    "turn.failed",
-                    &serde_json::json!({
-                        "turnId":run.request.external_turn_id,
-                        "status":"cancelled",
-                        "summary":"cancelled"
-                    }),
+                    &RunResult {
+                        run_id: run.id.clone(),
+                        status: "cancelled".into(),
+                        summary: "cancelled".into(),
+                        confidence: 0.0,
+                        steps_used: 0,
+                        max_prompt_tokens: 0,
+                    },
+                    NewJournalEntry::timeline(
+                        "turn.failed",
+                        serde_json::json!({
+                            "turnId":run.request.external_turn_id,
+                            "status":"cancelled",
+                            "summary":"cancelled"
+                        }),
+                    ),
                 )?;
             }
             cancelled = true;
@@ -675,6 +689,7 @@ impl EmbeddedAgent {
         self.inner
             .active
             .insert(run_id.into(), cancellation.clone());
+        self.inner.executing.insert(run_id.into());
         let agent = self.clone();
         let task_record = record.clone();
         tokio::spawn(async move {
@@ -865,7 +880,6 @@ impl EmbeddedAgent {
         let _reservation = execution.reservation.take();
         execution.tool_context.model_profile = profile.clone();
         let run_id = record.id.clone();
-        self.inner.executing.insert(run_id.clone());
         if let Err(error) = self.inner.store.mark_running(&run_id) {
             tracing::error!(%error, %run_id, "failed to mark run running");
         }
@@ -1019,7 +1033,6 @@ impl EmbeddedAgent {
         let _reservation = execution.reservation.take();
         execution.tool_context.model_profile = profile.clone();
         let run_id = record.id.clone();
-        self.inner.executing.insert(run_id.clone());
         let errors = Arc::new(Mutex::new(vec![]));
         let stream = Arc::new(StoreEventSink {
             store: self.inner.store.clone(),
@@ -2788,5 +2801,62 @@ mod tests {
         let result = store.get("run-a").unwrap().result.unwrap();
         assert_eq!(result.status, "cancelled");
         assert_eq!(result.summary, "cancelled");
+    }
+
+    fn idle_run(store: &SqliteRunStore, id: &str, status: &str) {
+        let timestamp = agent_store::now_millis();
+        store
+            .create_run(&RunRecord {
+                id: id.into(),
+                command_id: format!("cmd-{id}"),
+                request: SubmitRun {
+                    command_id: format!("cmd-{id}"),
+                    external_session_id: format!("session-{id}"),
+                    external_turn_id: format!("turn-{id}"),
+                    agent_id: "agent-1".into(),
+                    model: agent_core::ModelSelection::new("mock", "mock/model"),
+                    goal: "goal".into(),
+                    ..Default::default()
+                },
+                provider_snapshot: None,
+                model_profile: Default::default(),
+                status: status.into(),
+                result: None,
+                created_at: timestamp,
+                updated_at: timestamp,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_idle_run_writes_a_terminal_result_waiters_can_see() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        idle_run(&store, "run-idle", "accepted");
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::default()),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert!(agent.cancel("run-idle").unwrap());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            agent.wait_result("run-idle"),
+        )
+        .await
+        .expect("wait_result must not hang")
+        .unwrap();
+        assert_eq!(result.status, "cancelled");
+        assert!(!store.mark_running("run-idle").unwrap());
+        assert_eq!(store.get("run-idle").unwrap().status, "cancelled");
+        let events = store.journal("run-idle", 0).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "turn.failed")
+                .count(),
+            1
+        );
     }
 }

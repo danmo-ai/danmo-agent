@@ -185,13 +185,38 @@ impl SqliteRunStore {
         let conn = self.conn();
         run_by_column(&conn, "command_id", command_id)
     }
-    pub fn mark_running(&self, run_id: &str) -> Result<(), StoreError> {
+    /// Only an accepted run starts running; a cancel that already landed wins.
+    pub fn mark_running(&self, run_id: &str) -> Result<bool, StoreError> {
         let conn = self.conn();
-        conn.execute(
-            "UPDATE runs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND result_json IS NULL",
+        let changed = conn.execute(
+            "UPDATE runs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'accepted' AND result_json IS NULL",
             params![run_id, now_millis()],
         )?;
-        Ok(())
+        Ok(changed > 0)
+    }
+
+    /// Terminates a run that no task is executing: status, result and the
+    /// terminal timeline event commit together so waiters always see an end.
+    pub fn cancel_idle_run(
+        &self,
+        run_id: &str,
+        result: &RunResult,
+        event: NewJournalEntry,
+    ) -> Result<bool, StoreError> {
+        let run = self.get(run_id)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE runs SET status = 'cancelled', result_json = ?2, updated_at = ?3 WHERE id = ?1 AND result_json IS NULL",
+            params![run_id, serde_json::to_string(result)?, now_millis()],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        insert_journal_tx(&tx, &run, event)?;
+        tx.commit()?;
+        Ok(true)
     }
     pub fn finish(&self, result: &RunResult) -> Result<(), StoreError> {
         let conn = self.conn();
