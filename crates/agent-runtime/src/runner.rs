@@ -477,6 +477,41 @@ pub struct TurnRunner {
 impl TurnRunner {
     pub async fn run(
         &self,
+        context: TurnContext,
+        config: RunConfig,
+        cancellation: CancellationToken,
+    ) -> Result<RunReport, RunError> {
+        use tracing::Instrument;
+        let span = tracing::info_span!(
+            "turn",
+            session_id = %context.session_id,
+            turn_id = %context.turn_id,
+            model = %context.model,
+        );
+        async move {
+            let started = std::time::Instant::now();
+            let outcome = self.run_steps(context, config, cancellation).await;
+            match &outcome {
+                Ok(report) => tracing::info!(
+                    status = %report.status,
+                    steps = report.steps_used,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "turn finished"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "turn aborted"
+                ),
+            }
+            outcome
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn run_steps(
+        &self,
         mut context: TurnContext,
         config: RunConfig,
         cancellation: CancellationToken,
@@ -528,6 +563,7 @@ impl TurnRunner {
                     .append("user", json!({"content":MAX_STEPS_PROMPT}))?;
             }
             est_sent_tokens = estimate_turn_tokens(&context.messages);
+            tracing::debug!(step, est_tokens = est_sent_tokens, "step started");
             self.stream.publish(
                 &context.session_id,
                 &context.turn_id,
