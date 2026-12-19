@@ -99,6 +99,17 @@ pub fn model_history_to_messages(entries: &[ModelHistoryEntry]) -> Vec<AgentMess
     messages
 }
 
+/// Loop-control prompts the runner injects for one turn (final-step reminder,
+/// LLM retry notice). Replaying them in a later turn would tell the model to
+/// stop calling tools or retry a call that is long gone.
+pub fn is_synthetic_turn_prompt(message: &AgentMessage) -> bool {
+    message.role == "user"
+        && (message.content == agent_runtime::MAX_STEPS_PROMPT
+            || message
+                .content
+                .starts_with(agent_runtime::LLM_RETRY_PROMPT_PREFIX))
+}
+
 /// Drops orphaned results/calls and re-emits each surviving result after its
 /// owning assistant. Repeated IDs are scoped by assistant position.
 pub fn keep_complete_turn_pairs(messages: Vec<AgentMessage>) -> Vec<AgentMessage> {

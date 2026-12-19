@@ -71,13 +71,13 @@ dependencies = [
  "async-trait",
  "futures",
  "llm-types",
- "regex",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -85,7 +85,6 @@ name = "agent-store"
 version = "0.1.0"
 dependencies = [
  "agent-core",
- "agent-runtime",
  "rusqlite",
  "serde",
  "serde_json",

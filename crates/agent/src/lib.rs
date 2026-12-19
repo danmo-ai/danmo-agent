@@ -2,6 +2,7 @@ mod attachments;
 mod compaction;
 mod context;
 mod history;
+mod recovery;
 mod skills;
 mod timeline;
 pub use attachments::*;
@@ -20,7 +21,6 @@ use agent_core::{
     RunResolveContext, RunResult, SkillSnapshot, SubmitRun, ToolContext, WorkspaceResolver,
 };
 use agent_runtime::{
-    recovery::{resume_turn_with_spec, RecoveryManager, ResumeHandler, ResumeSpec},
     ChatProvider, EventSink, RunConfig, RunError, ToolHandler, ToolRegistry, TurnContext, TurnLog,
     TurnRunner,
 };
@@ -151,6 +151,7 @@ struct Inner {
     active_sessions: dashmap::DashSet<String>,
     executing: dashmap::DashSet<String>,
     notifications: tokio::sync::watch::Sender<u64>,
+    owner_id: String,
 }
 
 impl EmbeddedAgent {
@@ -183,6 +184,7 @@ impl EmbeddedAgent {
                 active_sessions: dashmap::DashSet::new(),
                 executing: dashmap::DashSet::new(),
                 notifications,
+                owner_id: uuid::Uuid::new_v4().to_string(),
             }),
         }
     }
@@ -336,9 +338,11 @@ impl EmbeddedAgent {
         self.inner
             .active
             .insert(record.id.clone(), cancellation.clone());
+        self.inner.executing.insert(record.id.clone());
+        self.claim(&record.id)?;
         let agent = self.clone();
         let task_record = record.clone();
-        tokio::spawn(async move {
+        self.spawn_supervised(record.id.clone(), async move {
             agent
                 .execute(
                     task_record,
@@ -347,6 +351,7 @@ impl EmbeddedAgent {
                     generation,
                     execution,
                     cancellation,
+                    false,
                 )
                 .await;
         });
@@ -447,6 +452,10 @@ impl EmbeddedAgent {
         payload: Value,
     ) -> Result<(), AgentError> {
         self.record_host_fact(run_id, "delegate.completed", payload)
+    }
+    /// Whether the run is blocked on an approval decision or an ask_user answer.
+    pub fn waiting_for(&self, run_id: &str) -> Result<Option<agent_store::RunWaiting>, AgentError> {
+        Ok(self.inner.store.waiting_for(run_id)?)
     }
     pub fn journal(&self, run_id: &str, after: u64) -> Result<Vec<JournalEntry>, AgentError> {
         self.get(run_id)?;
@@ -618,16 +627,28 @@ impl EmbeddedAgent {
             if let Some(token) = self.inner.active.get(&run.id) {
                 token.cancel();
             }
-            self.inner.store.set_status(&run.id, "cancelled")?;
-            if !self.inner.executing.contains(&run.id) {
-                self.inner.store.append_ui_event(
-                    &run.id,
-                    "turn.failed",
-                    &serde_json::json!({
-                        "turnId":run.request.external_turn_id,
-                        "status":"cancelled",
-                        "summary":"cancelled"
-                    }),
+            if self.inner.executing.contains(&run.id) {
+                // The executing task observes the token and writes the result;
+                // the eager status keeps a late completion from resurrecting it.
+                self.inner.store.set_status(&run.id, "cancelled")?;
+            } else {
+                self.inner.store.finish_with_event(
+                    &RunResult {
+                        run_id: run.id.clone(),
+                        status: "cancelled".into(),
+                        summary: "cancelled".into(),
+                        confidence: 0.0,
+                        steps_used: 0,
+                        max_prompt_tokens: 0,
+                    },
+                    NewJournalEntry::timeline(
+                        "turn.failed",
+                        serde_json::json!({
+                            "turnId":run.request.external_turn_id,
+                            "status":"cancelled",
+                            "summary":"cancelled"
+                        }),
+                    ),
                 )?;
             }
             cancelled = true;
@@ -651,12 +672,21 @@ impl EmbeddedAgent {
         if record.result.is_some() && !matches!(record.status.as_str(), "cancelled" | "failed") {
             return Ok(accepted(record));
         }
-        if self.inner.store.model_history(run_id)?.is_empty() {
+        let history = self.inner.store.model_history(run_id)?;
+        if history.is_empty() {
             return Err(AgentError::InvalidRun(
                 "cannot resume a run without persisted turn log entries".into(),
             ));
         }
+        if !history.iter().any(|entry| entry.kind == "user") {
+            self.inner.store.append_model(
+                run_id,
+                "user",
+                &serde_json::json!({"content": record.request.goal}),
+            )?;
+        }
         let reservation = self.reserve_session(&record.request)?;
+        recovery::repair_interrupted_run(&self.inner.store, run_id)?;
         let mut execution = self.execution_for(&record.request).await?;
         execution.reservation = reservation;
         let preparation = self
@@ -675,111 +705,81 @@ impl EmbeddedAgent {
         self.inner
             .active
             .insert(run_id.into(), cancellation.clone());
+        self.inner.executing.insert(run_id.into());
+        self.claim(run_id)?;
         let agent = self.clone();
         let task_record = record.clone();
-        tokio::spawn(async move {
+        self.spawn_supervised(run_id.to_string(), async move {
             agent
-                .execute_resume(
+                .execute(
                     task_record,
                     preparation.provider,
                     preparation.profile,
                     generation,
                     execution,
                     cancellation,
+                    true,
                 )
                 .await;
         });
         Ok(accepted(record))
     }
 
+    /// Takes over runs whose executor is gone: runs this instance is not
+    /// driving and no other process holds a live lease on. Each one is
+    /// repaired, then the newest parent run per session is resumed and the
+    /// rest are failed.
     pub async fn recover_running(&self) -> Result<usize, AgentError> {
-        let candidates = self.inner.store.running()?;
-        let errors = Arc::new(Mutex::new(vec![]));
-        let stream = Arc::new(StoreEventSink {
-            store: self.inner.store.clone(),
-            notifications: self.inner.notifications.clone(),
-            errors: errors.clone(),
-        });
-        let manager = RecoveryManager {
-            store: self.inner.store.clone(),
-            stream,
-            resume: Some(Arc::new(EmbeddedResumeHandler {
-                agent: self.clone(),
-            })),
-        };
-        manager
-            .recover_running()
-            .await
-            .map_err(|error| AgentError::Provider(error.to_string()))?;
-        for candidate in &candidates {
-            let record = self.inner.store.get(&candidate.id)?;
-            if record.result.is_none() && record.status == "failed" {
-                self.inner.store.finish(&RunResult {
-                    run_id: record.id.clone(),
-                    status: "failed".into(),
-                    summary: "expired (process restarted)".into(),
-                    confidence: 0.0,
-                    steps_used: 0,
-                    max_prompt_tokens: 0,
-                })?;
+        let store = &self.inner.store;
+        let now = now_millis();
+        let max_attempts = self.run_config().max_run_attempts;
+        let mut orphans = Vec::new();
+        for run in store.running()? {
+            let lease = store.lease(&run.id)?;
+            let owned_elsewhere = lease.is_live(now) && lease.owner_id != self.inner.owner_id;
+            if !self.inner.active.contains_key(&run.id) && !owned_elsewhere {
+                orphans.push((run, lease.attempt));
             }
         }
-        for candidate in &candidates {
-            let record = self.inner.store.get(&candidate.id)?;
-            self.complete_abandoned_delegation(&record)?;
-        }
-        let persistence_errors = errors.lock().expect("run persistence errors").clone();
-        if !persistence_errors.is_empty() {
-            return Err(AgentError::Provider(format!(
-                "event persistence failed: {}",
-                persistence_errors.join("; ")
-            )));
+        // Children first so their parents see finished delegations.
+        orphans.sort_by(|(a, _), (b, _)| {
+            is_subagent(b)
+                .cmp(&is_subagent(a))
+                .then(b.created_at.cmp(&a.created_at))
+                .then(b.id.cmp(&a.id))
+        });
+        let mut resumed_sessions = BTreeSet::new();
+        for (run, attempts) in &orphans {
+            recovery::repair_interrupted_run(store, &run.id)?;
+            if is_subagent(run) {
+                self.fail_run(&run.id, recovery::RESTART_REASON)?;
+                if let Some(parent) = recovery::parent_run_id(store, run)? {
+                    recovery::settle_finished_delegations(store, &parent)?;
+                }
+                continue;
+            }
+            recovery::settle_finished_delegations(store, &run.id)?;
+            // Only the newest run of a session resumes; older ones would race it.
+            let failure = if store.model_history(&run.id)?.is_empty()
+                || !resumed_sessions.insert(run.request.external_session_id.clone())
+            {
+                Some(recovery::RESTART_REASON.to_string())
+            } else if max_attempts > 0 && *attempts >= max_attempts {
+                Some(format!(
+                    "abandoned after {attempts} attempts (process restarted each time)"
+                ))
+            } else {
+                self.resume(&run.id)
+                    .await
+                    .err()
+                    .map(|error| error.to_string())
+            };
+            if let Some(reason) = failure {
+                self.fail_run(&run.id, &reason)?;
+            }
         }
         notify(&self.inner.notifications);
-        Ok(candidates.len())
-    }
-
-    fn complete_abandoned_delegation(&self, record: &RunRecord) -> Result<(), AgentError> {
-        if record.request.agent_mode != "subagent" {
-            return Ok(());
-        }
-        let Some(parent_frame) = record.request.turn_path.iter().rev().nth(1) else {
-            return Ok(());
-        };
-        let Some(parent) = self.inner.store.list_runs()?.into_iter().find(|run| {
-            run.request.external_session_id == record.request.external_session_id
-                && run.request.external_turn_id == parent_frame.turn_id
-        }) else {
-            return Ok(());
-        };
-        let events = self.inner.store.journal(&parent.id, 0)?;
-        let Some(started) = events.iter().find(|event| {
-            event.kind == "delegate.started"
-                && event.payload["childTurnId"] == record.request.external_turn_id
-        }) else {
-            return Ok(());
-        };
-        let call_id = started.payload["callId"].as_str().unwrap_or_default();
-        if events.iter().any(|event| {
-            event.kind == "delegate.completed"
-                && event.payload["callId"] == call_id
-                && event.payload["childTurnId"] == record.request.external_turn_id
-        }) {
-            return Ok(());
-        }
-        self.inner.store.append_ui_event(
-            &parent.id,
-            "delegate.completed",
-            &serde_json::json!({
-                "agentId":record.request.agent_id,
-                "status":"failed",
-                "summary":"expired (process restarted)",
-                "childTurnId":record.request.external_turn_id,
-                "callId":call_id,
-            }),
-        )?;
-        notify(&self.inner.notifications);
-        Ok(())
+        Ok(orphans.len())
     }
 
     async fn execution_for(&self, request: &SubmitRun) -> Result<ExecutionPreparation, AgentError> {
@@ -853,6 +853,7 @@ impl EmbeddedAgent {
         Ok(registry)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         self,
         record: RunRecord,
@@ -861,11 +862,11 @@ impl EmbeddedAgent {
         generation: llm_types::GenerationOptions,
         mut execution: ExecutionPreparation,
         cancellation: CancellationToken,
+        resumed: bool,
     ) {
         let _reservation = execution.reservation.take();
         execution.tool_context.model_profile = profile.clone();
         let run_id = record.id.clone();
-        self.inner.executing.insert(run_id.clone());
         if let Err(error) = self.inner.store.mark_running(&run_id) {
             tracing::error!(%error, %run_id, "failed to mark run running");
         }
@@ -875,16 +876,27 @@ impl EmbeddedAgent {
             notifications: self.inner.notifications.clone(),
             errors: errors.clone(),
         });
+        if resumed {
+            stream.publish(
+                &record.request.external_session_id,
+                &run_id,
+                "turn.started",
+                serde_json::json!({
+                    "turnId": record.request.external_turn_id,
+                    "agentId": record.request.agent_id,
+                    "goal": record.request.goal,
+                }),
+            );
+        }
         let log = Arc::new(StoreTurnLog {
             store: self.inner.store.clone(),
             run_id: run_id.clone(),
             notifications: self.inner.notifications.clone(),
-            errors: errors.clone(),
         });
         let runner = TurnRunner {
             provider,
             stream: stream.clone(),
-            log: log.clone(),
+            log,
             registry: execution.registry,
             approval: self
                 .inner
@@ -929,20 +941,12 @@ impl EmbeddedAgent {
             llm_types::Role::System,
             vec![llm_types::ContentPart::text(system)],
         )];
-        let (history, history_includes_current) =
-            match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
-                Ok(history) => history,
-                Err(error) => {
-                    self.finish_execution(run_id, Err(RunError::Tool(error.to_string())), errors);
-                    return;
-                }
-            };
-        messages.extend(history);
-        if !history_includes_current {
-            messages.push(agent_runtime::user_message_with_attachments(
-                &record.request.goal,
-                &record.request.attachments,
-            ));
+        match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
+            Ok(history) => messages.extend(history),
+            Err(error) => {
+                self.finish_execution(run_id, Err(RunError::Tool(error.to_string())), errors);
+                return;
+            }
         }
         let context = TurnContext {
             session_id: record.request.external_session_id.clone(),
@@ -951,7 +955,7 @@ impl EmbeddedAgent {
             model: record.request.model.model_ref(),
             profile,
             generation,
-            max_steps: record.request.max_steps,
+            max_steps: self.remaining_step_budget(&record),
             messages,
             tools: vec![],
             turn_context: record.request.context.clone(),
@@ -970,7 +974,7 @@ impl EmbeddedAgent {
         let outcome = runner.run(context, self.run_config(), cancellation).await;
         match &outcome {
             Ok(report) => {
-                if record.request.agent_mode != "subagent" {
+                if !is_subagent(&record) {
                     stream.publish(
                         &record.request.external_session_id,
                         &run_id,
@@ -1008,114 +1012,120 @@ impl EmbeddedAgent {
         self.finish_execution(run_id, outcome, errors);
     }
 
-    async fn execute_resume(
-        self,
-        record: RunRecord,
-        provider: Arc<dyn ChatProvider>,
-        profile: llm_types::ModelProfile,
-        generation: llm_types::GenerationOptions,
-        mut execution: ExecutionPreparation,
-        cancellation: CancellationToken,
-    ) {
-        let _reservation = execution.reservation.take();
-        execution.tool_context.model_profile = profile.clone();
-        let run_id = record.id.clone();
-        self.inner.executing.insert(run_id.clone());
-        let errors = Arc::new(Mutex::new(vec![]));
-        let stream = Arc::new(StoreEventSink {
-            store: self.inner.store.clone(),
-            notifications: self.inner.notifications.clone(),
-            errors: errors.clone(),
-        });
-        let log = Arc::new(StoreTurnLog {
-            store: self.inner.store.clone(),
-            run_id: run_id.clone(),
-            notifications: self.inner.notifications.clone(),
-            errors: errors.clone(),
-        });
-        let tools = execution.registry.schemas();
-        let runner = TurnRunner {
-            provider,
-            stream: stream.clone(),
-            log,
-            registry: execution.registry,
-            approval: self
-                .inner
-                .approval
-                .read()
-                .expect("approval factory lock")
-                .as_ref()
-                .map(|factory| factory.for_run(&resolve_context(&record.request), &record.id)),
-            observer: self
-                .inner
-                .tool_observer
-                .read()
-                .expect("tool observer lock")
-                .clone(),
+    /// Steps already started before a crash count against the run's budget, so
+    /// a run that keeps getting resumed cannot loop forever. At least one step
+    /// is left for the final summary.
+    fn remaining_step_budget(&self, record: &RunRecord) -> usize {
+        let budget = if record.request.max_steps == 0 {
+            self.run_config().max_steps
+        } else {
+            record.request.max_steps
         };
-        let steers = self
-            .inner
-            .steers
-            .read()
-            .expect("steer factory lock")
-            .as_ref()
-            .map(|factory| factory.for_run(&resolve_context(&record.request)));
-        let checkpoint = self
+        let used = self
             .inner
             .store
-            .checkpoint(&record.request.external_session_id)
-            .unwrap_or(None);
-        let (checkpoint_text, active_todos, file_changes) = match &checkpoint {
-            Some(checkpoint) => (
-                checkpoint.summary.clone(),
-                format_active_todos(&checkpoint.todos),
-                format_file_changes(&checkpoint.file_changes),
-            ),
-            None => (
-                record.request.checkpoint.clone(),
-                format_active_todos(&record.request.checkpoint_todos),
-                format_file_changes(&record.request.checkpoint_file_changes),
-            ),
-        };
-        let (history, history_includes_current) =
-            match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
-                Ok(history) => history,
-                Err(error) => {
-                    self.finish_execution(run_id, Err(RunError::Tool(error.to_string())), errors);
-                    return;
+            .journal(&record.id, 0)
+            .map(|events| {
+                events
+                    .iter()
+                    .filter(|event| event.kind == "step.started")
+                    .count()
+            })
+            .unwrap_or(0);
+        budget.saturating_sub(used).max(1)
+    }
+
+    /// A panic inside the loop must still end the run; otherwise the result
+    /// never lands and waiters hang until the next process restart.
+    fn spawn_supervised(
+        &self,
+        run_id: String,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let supervisor = self.clone();
+        let mut handle = tokio::spawn(task);
+        tokio::spawn(async move {
+            let ttl = supervisor.run_config().run_lease_ttl;
+            let renew_every = (ttl / 3).max(std::time::Duration::from_millis(10));
+            let joined = loop {
+                tokio::select! {
+                    joined = &mut handle => break joined,
+                    _ = tokio::time::sleep(renew_every) => supervisor.renew(&run_id),
                 }
             };
-        let outcome = resume_turn_with_spec(
-            self.inner.store.clone(),
-            stream,
-            &runner,
-            &record.request.external_session_id,
-            &run_id,
-            ResumeSpec {
-                model: record.request.model.model_ref(),
-                profile,
-                generation,
-                max_steps: record.request.max_steps,
-                tools,
-                turn_context: record.request.context,
-                history,
-                history_includes_current,
-                attachments: record.request.attachments.clone(),
-                persona: record.request.system_prompt,
-                checkpoint: checkpoint_text,
-                active_todos,
-                file_changes,
-                active_skills: execution.snapshot.skills,
-                skill_tools_active: execution.skill_tools_active,
-                plan_mode: record.request.plan_mode,
-                steers,
-                tool_context: execution.tool_context,
+            let Err(error) = joined else {
+                return;
+            };
+            let message = if error.is_panic() {
+                let panic = error.into_panic();
+                let detail = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|value| value.to_string()))
+                    .unwrap_or_else(|| "unknown panic".into());
+                format!("agent loop panicked: {detail}")
+            } else {
+                "agent loop task was aborted".to_string()
+            };
+            tracing::error!(%run_id, %message, "run task ended abnormally");
+            if let Err(error) = supervisor.fail_run(&run_id, &message) {
+                tracing::error!(%error, %run_id, "failed to record abandoned run");
+            }
+        });
+    }
+
+    fn lease_deadline(&self) -> u64 {
+        now_millis() + self.run_config().run_lease_ttl.as_millis() as u64
+    }
+
+    fn claim(&self, run_id: &str) -> Result<agent_store::RunLease, AgentError> {
+        let claimed =
+            self.inner
+                .store
+                .claim_run(run_id, &self.inner.owner_id, self.lease_deadline());
+        if claimed.is_err() {
+            self.inner.active.remove(run_id);
+            self.inner.executing.remove(run_id);
+        }
+        Ok(claimed?)
+    }
+
+    fn renew(&self, run_id: &str) {
+        if let Err(error) =
+            self.inner
+                .store
+                .renew_lease(run_id, &self.inner.owner_id, self.lease_deadline())
+        {
+            tracing::warn!(%error, %run_id, "failed to renew run lease");
+        }
+    }
+
+    /// Ends a run that no loop will finish, with its timeline event, in one
+    /// transaction, and releases its slots.
+    fn fail_run(&self, run_id: &str, summary: &str) -> Result<(), AgentError> {
+        let record = self.get(run_id)?;
+        self.inner.store.finish_with_event(
+            &RunResult {
+                run_id: run_id.to_string(),
+                status: "failed".into(),
+                summary: summary.to_string(),
+                confidence: 0.0,
+                steps_used: 0,
+                max_prompt_tokens: 0,
             },
-            self.run_config(),
-            cancellation,
-        )
-        .await;
-        self.finish_execution(run_id, outcome, errors);
+            NewJournalEntry::timeline(
+                "turn.failed",
+                serde_json::json!({
+                    "turnId": record.request.external_turn_id,
+                    "status": "failed",
+                    "summary": summary,
+                }),
+            ),
+        )?;
+        self.inner.active.remove(run_id);
+        self.inner.executing.remove(run_id);
+        notify(&self.inner.notifications);
+        Ok(())
     }
 
     fn finish_execution(
@@ -1179,7 +1189,7 @@ fn retained_resume_history(
     store: &SqliteRunStore,
     record: &RunRecord,
     checkpoint: Option<&AgentCheckpoint>,
-) -> Result<(Vec<llm_types::Message>, bool), AgentError> {
+) -> Result<Vec<llm_types::Message>, AgentError> {
     let runs = store.session_runs(&record.request.external_session_id)?;
     let retain_from = checkpoint
         .map(|value| value.retain_from_turn_id.as_str())
@@ -1201,9 +1211,12 @@ fn retained_resume_history(
             }
             retained = retained.into_iter().skip(skip).collect();
         }
+        if run.id != record.id {
+            retained.retain(|message| !history::is_synthetic_turn_prompt(message));
+        }
         messages.extend(keep_complete_turn_pairs(retained));
     }
-    Ok((history_to_messages(&messages), true))
+    Ok(history_to_messages(&messages))
 }
 
 fn recall_from_entries(
@@ -1251,6 +1264,10 @@ fn resolve_context(request: &SubmitRun) -> RunResolveContext {
         turn_path: request.turn_path.clone(),
         skill_grants: request.skill_grants.clone(),
     }
+}
+
+fn is_subagent(record: &RunRecord) -> bool {
+    record.request.agent_mode == "subagent"
 }
 
 fn validate_run(request: &SubmitRun) -> Result<(), AgentError> {
@@ -1371,16 +1388,6 @@ impl EventSink for StoreEventSink {
             }
         }
     }
-    fn resume_user(&self, _session_id: &str, turn_id: &str, payload: Value) {
-        match self.store.append_ui_event(turn_id, "user", &payload) {
-            Ok(_) => notify(&self.notifications),
-            Err(error) => self
-                .errors
-                .lock()
-                .expect("run persistence errors")
-                .push(error.to_string()),
-        }
-    }
     fn interaction_pending(
         &self,
         _session_id: &str,
@@ -1404,70 +1411,38 @@ impl EventSink for StoreEventSink {
             }
         }
     }
-    fn events_since(&self, session_id: &str) -> Vec<Value> {
-        let Ok(runs) = self.store.session_runs(session_id) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for run in runs {
-            let Ok(events) = self.store.journal(&run.id, 0) else {
-                continue;
-            };
-            for event in events {
-                out.push(serde_json::json!({
-                    "runId":run.id,
-                    "sessionId":session_id,
-                    "turnId":run.id,
-                    "seq":event.run_seq,
-                    "type":event.kind,
-                    "payload":event.payload,
-                }));
-            }
-        }
-        out
-    }
 }
-struct EmbeddedResumeHandler {
-    agent: EmbeddedAgent,
-}
-#[async_trait]
-impl ResumeHandler for EmbeddedResumeHandler {
-    async fn resume(&self, _session_id: &str, turn_id: &str) -> Result<(), RunError> {
-        self.agent
-            .resume(turn_id)
-            .await
-            .map(|_| ())
-            .map_err(|error| RunError::Tool(error.to_string()))
-    }
-}
-
 struct StoreTurnLog {
     store: Arc<SqliteRunStore>,
     run_id: String,
     notifications: tokio::sync::watch::Sender<u64>,
-    errors: Arc<Mutex<Vec<String>>>,
 }
 impl TurnLog for StoreTurnLog {
-    fn append(&self, kind: &str, data: Value) {
-        if let Err(error) = self.store.append_model(&self.run_id, kind, &data) {
-            self.errors
-                .lock()
-                .expect("run persistence errors")
-                .push(error.to_string());
-        }
+    fn append(&self, kind: &str, data: Value) -> Result<(), RunError> {
+        self.store
+            .append_model(&self.run_id, kind, &data)
+            .map(|_| ())
+            .map_err(|error| RunError::Persistence(error.to_string()))
     }
-    fn append_visible(&self, kind: &str, mut data: Value, presentation: Option<Value>) {
+    fn append_visible(
+        &self,
+        kind: &str,
+        mut data: Value,
+        presentation: Option<Value>,
+    ) -> Result<(), RunError> {
         if let Some(presentation) = presentation {
             data["presentation"] = presentation;
         }
-        match self.store.append_visible_model(&self.run_id, kind, &data) {
-            Ok(_) => notify(&self.notifications),
-            Err(error) => self
-                .errors
-                .lock()
-                .expect("run persistence errors")
-                .push(error.to_string()),
-        }
+        self.store
+            .append_visible_model(&self.run_id, kind, &data)
+            .map_err(|error| RunError::Persistence(error.to_string()))?;
+        notify(&self.notifications);
+        Ok(())
+    }
+    fn settle(&self, call_id: &str, name: &str, output: &str, error: &str) -> Result<(), RunError> {
+        self.store
+            .settle_tool_result(&self.run_id, call_id, name, output, error)
+            .map_err(|error| RunError::Persistence(error.to_string()))
     }
 }
 
@@ -1483,6 +1458,25 @@ mod tests {
     }
     #[async_trait]
     impl RunProviderFactory for FixedProviderFactory {
+        async fn provider_for(
+            &self,
+            _run: &SubmitRun,
+            _snapshot: Option<&Value>,
+        ) -> Result<ProviderPreparation, AgentError> {
+            Ok(ProviderPreparation {
+                provider: self.provider.clone(),
+                profile: llm_types::ModelProfile::default(),
+                generation: llm_types::GenerationOptions::default(),
+                snapshot: None,
+            })
+        }
+    }
+
+    struct DynProviderFactory {
+        provider: Arc<dyn ChatProvider>,
+    }
+    #[async_trait]
+    impl RunProviderFactory for DynProviderFactory {
         async fn provider_for(
             &self,
             _run: &SubmitRun,
@@ -1787,8 +1781,6 @@ mod tests {
             1
         );
         assert_eq!(messages.last().unwrap()["Content"], "hi");
-        // Go ResumeTurn appends a crash-recovered goal without replaying stale
-        // v1 attachment blobs from the request.
         assert!(messages.last().unwrap()["Parts"].is_null());
     }
     #[tokio::test]
@@ -2786,5 +2778,431 @@ mod tests {
         let result = store.get("run-a").unwrap().result.unwrap();
         assert_eq!(result.status, "cancelled");
         assert_eq!(result.summary, "cancelled");
+    }
+
+    fn idle_run(store: &SqliteRunStore, id: &str, status: &str) {
+        let timestamp = agent_store::now_millis();
+        store
+            .create_run(&RunRecord {
+                id: id.into(),
+                command_id: format!("cmd-{id}"),
+                request: SubmitRun {
+                    command_id: format!("cmd-{id}"),
+                    external_session_id: format!("session-{id}"),
+                    external_turn_id: format!("turn-{id}"),
+                    agent_id: "agent-1".into(),
+                    model: agent_core::ModelSelection::new("mock", "mock/model"),
+                    goal: "goal".into(),
+                    ..Default::default()
+                },
+                provider_snapshot: None,
+                model_profile: Default::default(),
+                status: status.into(),
+                result: None,
+                created_at: timestamp,
+                updated_at: timestamp,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_idle_run_writes_a_terminal_result_waiters_can_see() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        idle_run(&store, "run-idle", "accepted");
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::default()),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert!(agent.cancel("run-idle").unwrap());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            agent.wait_result("run-idle"),
+        )
+        .await
+        .expect("wait_result must not hang")
+        .unwrap();
+        assert_eq!(result.status, "cancelled");
+        assert!(!store.mark_running("run-idle").unwrap());
+        assert_eq!(store.get("run-idle").unwrap().status, "cancelled");
+        let events = store.journal("run-idle", 0).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "turn.failed")
+                .count(),
+            1
+        );
+    }
+
+    struct PanickingProvider;
+    #[async_trait]
+    impl ChatProvider for PanickingProvider {
+        async fn chat(
+            &self,
+            _request: llm_types::ChatRequest,
+            _cancellation: CancellationToken,
+        ) -> Result<llm_types::ChatResponse, RunError> {
+            panic!("provider exploded");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_loop_still_ends_the_run_and_frees_the_session() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(DynProviderFactory {
+                provider: Arc::new(PanickingProvider),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        let request = SubmitRun {
+            command_id: "command-panic".into(),
+            external_session_id: "session-panic".into(),
+            external_turn_id: "turn-1".into(),
+            agent_id: "agent-1".into(),
+            model: agent_core::ModelSelection::new("mock", "mock/model"),
+            goal: "hi".into(),
+            max_steps: 3,
+            ..Default::default()
+        };
+        let accepted = agent.submit(request.clone()).await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agent.wait_result(&accepted.run_id),
+        )
+        .await
+        .expect("wait_result must not hang after a panic")
+        .unwrap();
+        assert_eq!(result.status, "failed");
+        assert!(result.summary.contains("provider exploded"));
+        assert!(store
+            .journal(&accepted.run_id, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "turn.failed"));
+        assert!(agent.inner.active.is_empty());
+        let next = SubmitRun {
+            command_id: "command-panic-2".into(),
+            external_turn_id: "turn-2".into(),
+            ..request
+        };
+        agent
+            .submit(next)
+            .await
+            .expect("session reservation released");
+    }
+
+    fn crashed_run(store: &SqliteRunStore, id: &str, owner: &str, lease_until: u64, attempts: u32) {
+        idle_run(store, id, "running");
+        store
+            .append_visible_model(id, "user", &json!({"content":"goal"}))
+            .unwrap();
+        for _ in 0..attempts {
+            store.claim_run(id, owner, lease_until).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_leaves_live_leases_alone_and_takes_over_expired_ones() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let now = agent_store::now_millis();
+        crashed_run(&store, "run-live", "other-process", now + 60_000, 1);
+        crashed_run(
+            &store,
+            "run-dead",
+            "other-process",
+            now.saturating_sub(1),
+            1,
+        );
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::with_responses(vec![
+                    TraceChatProvider::text("resumed"),
+                ])),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert_eq!(agent.recover_running().await.unwrap(), 1);
+        let resumed = agent.wait_result("run-dead").await.unwrap();
+        assert_eq!(resumed.status, "completed");
+        assert_eq!(store.lease("run-dead").unwrap().attempt, 2);
+        let live = store.get("run-live").unwrap();
+        assert_eq!(live.status, "running");
+        assert!(live.result.is_none());
+        assert_eq!(store.lease("run-live").unwrap().attempt, 1);
+        assert_eq!(store.model_history("run-live").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_stops_resuming_a_run_that_keeps_crashing() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-crashy", "dead-process", 1, 3);
+        let provider = Arc::new(TraceChatProvider::default());
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        agent.recover_running().await.unwrap();
+        let result = store.get("run-crashy").unwrap().result.unwrap();
+        assert_eq!(result.status, "failed");
+        assert!(result.summary.contains("abandoned after 3 attempts"));
+        assert!(provider.exchanges().is_empty());
+        assert!(store
+            .journal("run-crashy", 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "turn.failed"));
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_approvals_and_expires_questions_left_open_by_a_crash() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-waiting", "dead-process", 1, 1);
+        store
+            .append_visible_model(
+                "run-waiting",
+                "assistant",
+                &json!({"content":"","tool_calls":[
+                    {"id":"ask-1","type":"function","function":{"name":"ask_user","arguments":"{}"}}
+                ]}),
+            )
+            .unwrap();
+        store
+            .append_ui_event(
+                "run-waiting",
+                "permission.ask",
+                &json!({"approvalId":"approval-1"}),
+            )
+            .unwrap();
+        store
+            .append_ui_event(
+                "run-waiting",
+                "ask_user.pending",
+                &json!({"callId":"ask-1"}),
+            )
+            .unwrap();
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::with_responses(vec![
+                    TraceChatProvider::text("resumed"),
+                ])),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        agent.recover_running().await.unwrap();
+        agent.wait_result("run-waiting").await.unwrap();
+        let journal = store.journal("run-waiting", 0).unwrap();
+        assert!(journal.iter().any(|event| {
+            event.kind == "permission.decided"
+                && event.payload["approvalId"] == "approval-1"
+                && event.payload["approved"] == false
+        }));
+        assert!(journal
+            .iter()
+            .any(|event| event.kind == "ask_user.expired" && event.payload["callId"] == "ask-1"));
+        assert_eq!(agent.waiting_for("run-waiting").unwrap(), None);
+    }
+
+    #[test]
+    fn later_turns_do_not_replay_loop_control_prompts_from_earlier_turns() {
+        let store = SqliteRunStore::in_memory().unwrap();
+        for (id, turn) in [("run-1", "turn-1"), ("run-2", "turn-2")] {
+            store
+                .create_run(&RunRecord {
+                    id: id.into(),
+                    command_id: format!("cmd-{id}"),
+                    request: SubmitRun {
+                        command_id: format!("cmd-{id}"),
+                        external_session_id: "shared".into(),
+                        external_turn_id: turn.into(),
+                        goal: "goal".into(),
+                        ..Default::default()
+                    },
+                    provider_snapshot: None,
+                    model_profile: Default::default(),
+                    status: "running".into(),
+                    result: None,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+        }
+        for entry in [
+            json!({"content":"first goal"}),
+            json!({"content":agent_runtime::MAX_STEPS_PROMPT}),
+        ] {
+            store.append_visible_model("run-1", "user", &entry).unwrap();
+        }
+        store
+            .append_visible_model("run-1", "assistant", &json!({"content":"summary"}))
+            .unwrap();
+        let retry = format!(
+            "{}boom. Please retry or respond in text.]",
+            agent_runtime::LLM_RETRY_PROMPT_PREFIX
+        );
+        store
+            .append_visible_model("run-2", "user", &json!({"content":"second goal"}))
+            .unwrap();
+        store
+            .append_visible_model("run-2", "user", &json!({"content":retry}))
+            .unwrap();
+        let record = store.get("run-2").unwrap();
+        let messages = retained_resume_history(&store, &record, None).unwrap();
+        let texts: Vec<String> = messages
+            .iter()
+            .map(|message| message.text_content())
+            .collect();
+        assert!(texts.contains(&"first goal".to_string()));
+        assert!(texts.contains(&"summary".to_string()));
+        assert!(!texts
+            .iter()
+            .any(|text| text == agent_runtime::MAX_STEPS_PROMPT));
+        assert!(
+            texts.contains(&retry),
+            "the current turn keeps its own retry notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_runs_only_get_the_steps_they_have_left() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        idle_run(&store, "run-budget", "running");
+        for step in 1..=4 {
+            store
+                .append_ui_event("run-budget", "step.started", &json!({"step":step}))
+                .unwrap();
+        }
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::default()),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        let mut record = store.get("run-budget").unwrap();
+        record.request.max_steps = 6;
+        assert_eq!(agent.remaining_step_budget(&record), 2);
+        record.request.max_steps = 3;
+        assert_eq!(agent.remaining_step_budget(&record), 1);
+    }
+
+    fn assistant_with_calls(ids: &[&str]) -> Value {
+        json!({"content":"","tool_calls": ids.iter().map(|id| json!({
+            "id":id,"type":"function","function":{"name":"write","arguments":"{}"}
+        })).collect::<Vec<_>>()})
+    }
+
+    async fn recover_one(store: &Arc<SqliteRunStore>, run_id: &str) -> RunResult {
+        let agent = EmbeddedAgent::new(
+            store.clone(),
+            Arc::new(FixedProviderFactory {
+                provider: Arc::new(TraceChatProvider::with_responses(vec![
+                    TraceChatProvider::text("resumed"),
+                ])),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        assert_eq!(agent.recover_running().await.unwrap(), 1);
+        agent.wait_result(run_id).await.unwrap()
+    }
+
+    fn tool_results(store: &SqliteRunStore, run_id: &str) -> Vec<(String, String)> {
+        store
+            .model_history(run_id)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == "tool_result")
+            .map(|entry| {
+                (
+                    entry.data["call_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    entry.data["output"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn crash_after_assistant_tool_calls_expires_the_calls_and_resumes() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-c1", "dead", 1, 1);
+        store
+            .append_visible_model("run-c1", "assistant", &assistant_with_calls(&["c1"]))
+            .unwrap();
+        let result = recover_one(&store, "run-c1").await;
+        assert_eq!(result.status, "completed");
+        assert_eq!(
+            tool_results(&store, "run-c1"),
+            vec![("c1".to_string(), "expired (process restarted)".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_mid_batch_keeps_committed_and_settled_results_and_expires_only_lost_calls() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-c2", "dead", 1, 1);
+        store
+            .append_visible_model(
+                "run-c2",
+                "assistant",
+                &assistant_with_calls(&["a", "b", "c"]),
+            )
+            .unwrap();
+        store
+            .append_visible_model(
+                "run-c2",
+                "tool_result",
+                &json!({"call_id":"a","name":"write","output":"a-done"}),
+            )
+            .unwrap();
+        store
+            .settle_tool_result("run-c2", "b", "write", "b-done", "")
+            .unwrap();
+        let result = recover_one(&store, "run-c2").await;
+        assert_eq!(result.status, "completed");
+        assert_eq!(
+            tool_results(&store, "run-c2"),
+            vec![
+                ("a".to_string(), "a-done".to_string()),
+                ("b".to_string(), "b-done".to_string()),
+                ("c".to_string(), "expired (process restarted)".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_before_finish_resumes_to_a_single_terminal_result() {
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        crashed_run(&store, "run-c3", "dead", 1, 1);
+        store
+            .append_visible_model("run-c3", "assistant", &json!({"content":"almost done"}))
+            .unwrap();
+        let result = recover_one(&store, "run-c3").await;
+        assert_eq!(result.status, "completed");
+        let terminal = store
+            .journal("run-c3", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event.kind.as_str(), "turn.ended" | "turn.failed"))
+            .count();
+        assert!(
+            terminal <= 1,
+            "at most one terminal timeline event, got {terminal}"
+        );
+        assert!(store.lease("run-c3").unwrap().lease_until.is_none());
     }
 }

@@ -261,7 +261,7 @@ pub fn tool_calls_from_data(data: Option<&Value>) -> Vec<ToolCall> {
     out
 }
 
-/// Mirrors Go `entriesToChatMessages` (whitelist + trimmed entries).
+/// Converts persisted entries to chat messages (whitelisted kinds, trimmed).
 pub fn entries_to_messages(entries: &[Value]) -> Vec<Message> {
     let trimmed = trimmed_turn_entries(entries);
     let mut out = Vec::new();
@@ -377,10 +377,6 @@ pub fn entry_with_seq(entry: &Value, seq: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recovery::{close_incomplete_tool_pairs, MemoryRecoveryStore, RecoveryStore};
-    use crate::runner::EventSink;
-    use crate::trace::TraceEventSink;
-    use std::sync::Arc;
 
     #[test]
     fn trim_filters_trailing_unfinished_and_partial_tool_pairs() {
@@ -431,70 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_call_ids_are_scoped_to_their_assistant_and_recover_idempotently() {
-        let store = Arc::new(MemoryRecoveryStore::default());
-        store.set_entries(
-            "turn-1",
-            vec![
-                json!({"type":"user","data":{"content":"go"}}),
-                json!({"type":"assistant","data":{"content":"first","tool_calls":[
-                    {"id":"shared","name":"read_file","arguments":{"path":"first"}}
-                ]}}),
-                json!({"type":"tool_result","data":{"call_id":"shared","name":"read_file","output":"first result"}}),
-                json!({"type":"assistant","data":{"content":"second","tool_calls":[
-                    {"id":"shared","name":"read_file","arguments":{"path":"second"}}
-                ]}}),
-            ],
-        );
-        let incomplete = list_incomplete_tool_calls(&store.entries("turn-1"));
-        assert_eq!(incomplete.len(), 1);
-        assert_eq!(incomplete[0].input["path"], "second");
-        let stream = Arc::new(TraceEventSink::default());
-        close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), "session-1", "turn-1");
-        close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), "session-1", "turn-1");
-        let messages = entries_to_messages(&store.entries("turn-1"));
-        assert_eq!(messages.len(), 5);
-        assert_eq!(messages[1].text_content(), "first");
-        assert_eq!(messages[2].text_content(), "first result");
-        assert_eq!(messages[3].text_content(), "second");
-        assert_eq!(messages[4].text_content(), "expired (process restarted)");
-        assert_eq!(
-            stream
-                .events()
-                .iter()
-                .filter(|event| event["type"] == "tool.error")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn duplicate_ids_inside_one_batch_close_every_invocation() {
-        let store = Arc::new(MemoryRecoveryStore::default());
-        store.set_entries(
-            "turn-1",
-            vec![
-                json!({"type":"user","data":{"content":"go"}}),
-                json!({"type":"assistant","data":{"tool_calls":[
-                    {"id":"shared","name":"read_file","arguments":{"path":"a"}},
-                    {"id":"shared","name":"write","arguments":{"path":"b"}}
-                ]}}),
-            ],
-        );
-        assert_eq!(
-            list_incomplete_tool_calls(&store.entries("turn-1")).len(),
-            2
-        );
-        let stream = Arc::new(TraceEventSink::default());
-        close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), "session-1", "turn-1");
-        let messages = entries_to_messages(&store.entries("turn-1"));
-        assert_eq!(messages.len(), 4);
-        assert_eq!(messages[2].name.as_deref(), Some("read_file"));
-        assert_eq!(messages[3].name.as_deref(), Some("write"));
-        assert!(list_incomplete_tool_calls(&store.entries("turn-1")).is_empty());
-    }
-
-    #[test]
     fn late_results_reorder_to_their_owner_and_empty_ids_are_dropped() {
         let entries = vec![
             json!({"type":"user","data":{"content":"weather"}}),
@@ -518,46 +450,5 @@ mod tests {
         assert_eq!(messages[4].text_content(), "file");
         assert_eq!(messages[5].text_content(), "office done");
         assert_eq!(messages[6].text_content(), "forecast");
-    }
-
-    #[test]
-    fn close_incomplete_pairs_is_idempotent_and_keeps_ui_and_jsonl_in_sync() {
-        let store = Arc::new(MemoryRecoveryStore::default());
-        store.set_entries(
-            "turn-1",
-            vec![
-                json!({"type":"user","data":{"content":"go"}}),
-                json!({"type":"assistant","data":{"tool_calls":[
-                    {"id":"call-1","name":"write","arguments":{"path":"a"}}
-                ]}}),
-            ],
-        );
-        let stream = Arc::new(TraceEventSink::default());
-        stream.publish(
-            "session-1",
-            "turn-1",
-            "tool.pending",
-            json!({"callId":"call-1","name":"write","status":"pending","input":{"path":"a"}}),
-        );
-        close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), "session-1", "turn-1");
-        close_incomplete_tool_pairs(store.as_ref(), stream.as_ref(), "session-1", "turn-1");
-        let entries = store.entries("turn-1");
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| entry["type"] == "tool_result")
-                .count(),
-            1
-        );
-        assert_eq!(entries[2]["data"]["output"], "expired (process restarted)");
-        let events = stream.events();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event["type"] == "tool.error")
-                .count(),
-            1
-        );
-        assert_eq!(events.last().unwrap()["payload"]["input"]["path"], "a");
     }
 }

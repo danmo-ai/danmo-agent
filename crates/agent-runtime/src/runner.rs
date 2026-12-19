@@ -26,6 +26,7 @@ STRICT REQUIREMENTS:
 
 This is your FINAL response for this turn.
 </system-reminder>"#;
+pub const LLM_RETRY_PROMPT_PREFIX: &str = "[System: LLM call failed — ";
 const TOOL_ERROR_HINT: &str = "\n[Analyze the error above and try a different approach.]";
 const READ_SKILL_PRUNE_MARKER: &str = "[read_skill result truncated by context compaction";
 const READ_SKILL_PRUNE_PLACEHOLDER: &str = "[read_skill result truncated by context compaction — original text omitted. Call read_skill again with the same path if you still need it.]";
@@ -92,7 +93,7 @@ pub struct RunConfig {
     pub max_tool_output_chars: usize,
     pub auto_approve: bool,
     pub interactive_permissions: bool,
-    /// Go-compatible permission preset: discuss, plan, interactive or auto.
+    /// Permission preset: discuss, plan, interactive or auto.
     pub permission_mode: String,
     pub session_grants: SessionGrants,
     pub compaction_enabled: bool,
@@ -102,6 +103,18 @@ pub struct RunConfig {
     pub keep_recent_tool_steps: usize,
     pub context_window: u64,
     pub max_output_tokens: u64,
+    /// Upper bound for one provider call; a timeout counts as a retryable LLM failure.
+    pub llm_call_timeout: Option<Duration>,
+    /// Default upper bound for non-interaction tools without their own limit.
+    pub tool_timeout: Option<Duration>,
+    /// How long a permission prompt may stay unanswered before it is rejected.
+    pub approval_timeout: Option<Duration>,
+    /// Execution attempts (first run plus resumes) before startup recovery
+    /// gives up on a run instead of resuming it into another crash.
+    pub max_run_attempts: u32,
+    /// Ownership lease an executing process keeps renewing; recovery in
+    /// another process only takes over runs whose lease has expired.
+    pub run_lease_ttl: Duration,
 }
 impl Default for RunConfig {
     fn default() -> Self {
@@ -121,6 +134,11 @@ impl Default for RunConfig {
             keep_recent_tool_steps: 3,
             context_window: 128_000,
             max_output_tokens: 8192,
+            llm_call_timeout: None,
+            tool_timeout: None,
+            approval_timeout: None,
+            max_run_attempts: 3,
+            run_lease_ttl: Duration::from_secs(30),
         }
     }
 }
@@ -184,6 +202,79 @@ pub enum RunError {
     Llm(String),
     #[error("{0}")]
     Tool(String),
+    #[error("turn log persistence failed: {0}")]
+    Persistence(String),
+    /// Provider error that retrying cannot fix (bad credentials, unknown model,
+    /// malformed request).
+    #[error("{0}")]
+    LlmFatal(String),
+    /// The provider rejected the prompt for exceeding the context window.
+    #[error("{0}")]
+    ContextOverflow(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmErrorKind {
+    Retryable,
+    Fatal,
+    ContextOverflow,
+}
+
+impl RunError {
+    /// Maps a provider error message to the variant the step loop acts on.
+    /// Providers that know the HTTP status should construct the variant
+    /// directly; this is the fallback for plain messages.
+    pub fn from_llm_message(message: impl Into<String>) -> Self {
+        let message = message.into();
+        match classify_llm_message(&message) {
+            LlmErrorKind::Retryable => RunError::Llm(message),
+            LlmErrorKind::Fatal => RunError::LlmFatal(message),
+            LlmErrorKind::ContextOverflow => RunError::ContextOverflow(message),
+        }
+    }
+
+    pub fn llm_kind(&self) -> LlmErrorKind {
+        match self {
+            RunError::LlmFatal(_) => LlmErrorKind::Fatal,
+            RunError::ContextOverflow(_) => LlmErrorKind::ContextOverflow,
+            RunError::Llm(message)
+                if classify_llm_message(message) == LlmErrorKind::ContextOverflow =>
+            {
+                LlmErrorKind::ContextOverflow
+            }
+            _ => LlmErrorKind::Retryable,
+        }
+    }
+}
+
+fn classify_llm_message(message: &str) -> LlmErrorKind {
+    let lower = message.to_ascii_lowercase();
+    const OVERFLOW: &[&str] = &[
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "prompt is too long",
+        "too many tokens",
+        "input is too long",
+    ];
+    const FATAL: &[&str] = &[
+        "invalid_api_key",
+        "invalid api key",
+        "incorrect api key",
+        "unauthorized",
+        "authentication",
+        "permission_denied",
+        "model_not_found",
+        "does not exist",
+        "invalid_request_error",
+    ];
+    if OVERFLOW.iter().any(|needle| lower.contains(needle)) {
+        LlmErrorKind::ContextOverflow
+    } else if FATAL.iter().any(|needle| lower.contains(needle)) {
+        LlmErrorKind::Fatal
+    } else {
+        LlmErrorKind::Retryable
+    }
 }
 
 #[async_trait]
@@ -233,6 +324,11 @@ pub trait ToolHandler: Send + Sync {
     }
     fn classification(&self) -> agent_core::ToolClassification {
         agent_core::ToolClassification::default()
+    }
+    /// Per-tool execution limit; `None` falls back to `RunConfig::tool_timeout`.
+    /// Interaction tools that wait on a person should keep this `None`.
+    fn timeout(&self) -> Option<Duration> {
+        None
     }
     async fn execute(
         &self,
@@ -310,11 +406,6 @@ pub trait EventSink: Send + Sync {
         self.publish(session_id, turn_id, typ, payload);
         Ok(())
     }
-    /// Recovery scans persisted stream events for a session. Stores that do not
-    /// retain readable events fall back to turn-log-only recovery.
-    fn events_since(&self, _session_id: &str) -> Vec<Value> {
-        Vec::new()
-    }
     /// Interaction adapters may persist a pending presentation without making
     /// the generic trace stream aware of host-only interaction cards.
     fn interaction_pending(
@@ -325,17 +416,32 @@ pub trait EventSink: Send + Sync {
     ) -> Result<(), RunError> {
         Ok(())
     }
-    fn resume_user(&self, session_id: &str, turn_id: &str, payload: Value) {
-        self.publish(session_id, turn_id, "user.message", payload);
-    }
 }
+/// Model history is write-ahead: a failed append aborts the step before any
+/// tool side effect so recovery never runs into calls it cannot see.
 pub trait TurnLog: Send + Sync {
     /// Appends a model-only fact. Internal prompts and retries use this path.
-    fn append(&self, typ: &str, data: Value);
+    fn append(&self, typ: &str, data: Value) -> Result<(), RunError>;
     /// Appends a model fact that is also the canonical source for its UI projection.
     /// The default keeps non-persistent trace sinks behaviorally unchanged.
-    fn append_visible(&self, typ: &str, data: Value, _presentation: Option<Value>) {
-        self.append(typ, data);
+    fn append_visible(
+        &self,
+        typ: &str,
+        data: Value,
+        _presentation: Option<Value>,
+    ) -> Result<(), RunError> {
+        self.append(typ, data)
+    }
+    /// Durably records a finished tool before its in-order commit so a crash
+    /// mid-batch can replay the real outcome instead of reporting it as lost.
+    fn settle(
+        &self,
+        _call_id: &str,
+        _name: &str,
+        _output: &str,
+        _error: &str,
+    ) -> Result<(), RunError> {
+        Ok(())
     }
 }
 pub trait ToolResultObserver: Send + Sync {
@@ -362,6 +468,41 @@ pub struct TurnRunner {
 
 impl TurnRunner {
     pub async fn run(
+        &self,
+        context: TurnContext,
+        config: RunConfig,
+        cancellation: CancellationToken,
+    ) -> Result<RunReport, RunError> {
+        use tracing::Instrument;
+        let span = tracing::info_span!(
+            "turn",
+            session_id = %context.session_id,
+            turn_id = %context.turn_id,
+            model = %context.model,
+        );
+        async move {
+            let started = std::time::Instant::now();
+            let outcome = self.run_steps(context, config, cancellation).await;
+            match &outcome {
+                Ok(report) => tracing::info!(
+                    status = %report.status,
+                    steps = report.steps_used,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "turn finished"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "turn aborted"
+                ),
+            }
+            outcome
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn run_steps(
         &self,
         mut context: TurnContext,
         config: RunConfig,
@@ -398,7 +539,7 @@ impl TurnRunner {
             if cancellation.is_cancelled() {
                 return Err(RunError::Cancelled);
             }
-            if config.compaction_enabled && step > 1 {
+            if config.compaction_enabled {
                 context.messages = compact_messages(
                     context.messages,
                     &config,
@@ -410,9 +551,11 @@ impl TurnRunner {
             let last_step = step == max_steps;
             if last_step {
                 context.messages.push(Message::user(MAX_STEPS_PROMPT));
-                self.log.append("user", json!({"content":MAX_STEPS_PROMPT}));
+                self.log
+                    .append("user", json!({"content":MAX_STEPS_PROMPT}))?;
             }
             est_sent_tokens = estimate_turn_tokens(&context.messages);
+            tracing::debug!(step, est_tokens = est_sent_tokens, "step started");
             self.stream.publish(
                 &context.session_id,
                 &context.turn_id,
@@ -440,7 +583,21 @@ impl TurnRunner {
             request.presence_penalty = context.generation.presence_penalty;
             request.stop = context.generation.stop.clone();
             request.reasoning = context.generation.reasoning.clone();
-            let response = self.provider.chat(request, cancellation.clone()).await;
+            let started = std::time::Instant::now();
+            let chat = self.provider.chat(request, cancellation.clone());
+            let response = match config.llm_call_timeout {
+                Some(limit) => match tokio::time::timeout(limit, chat).await {
+                    Ok(response) => response,
+                    Err(_) => Err(RunError::Llm(format!("LLM call timed out after {limit:?}"))),
+                },
+                None => chat.await,
+            };
+            tracing::debug!(
+                step,
+                duration_ms = started.elapsed().as_millis() as u64,
+                ok = response.is_ok(),
+                "llm call"
+            );
             let response = match response {
                 Ok(response) => response,
                 Err(RunError::Cancelled) => return Err(RunError::Cancelled),
@@ -449,6 +606,7 @@ impl TurnRunner {
                         return Err(RunError::Cancelled);
                     }
                     failures += 1;
+                    let kind = error.llm_kind();
                     let message = error.to_string();
                     self.stream.publish(
                         &context.session_id,
@@ -456,12 +614,23 @@ impl TurnRunner {
                         "error",
                         json!({"message":message,"kind":"llm"}),
                     );
-                    if failures >= config.max_llm_failures {
+                    let overflow_unfixable = kind == LlmErrorKind::ContextOverflow && {
+                        let before = messages_byte_size(&context.messages);
+                        context.messages =
+                            force_compact_messages(std::mem::take(&mut context.messages), &config);
+                        messages_byte_size(&context.messages) >= before
+                    };
+                    if kind == LlmErrorKind::Fatal
+                        || overflow_unfixable
+                        || failures >= config.max_llm_failures
+                    {
                         final_report = Some(RunReport {
                             status: "failed".into(),
-                            summary: format!(
-                                "LLM call failed {failures} times in a row: {message}"
-                            ),
+                            summary: if failures >= config.max_llm_failures {
+                                format!("LLM call failed {failures} times in a row: {message}")
+                            } else {
+                                format!("LLM call failed and cannot be retried: {message}")
+                            },
                             confidence: 0.2,
                             steps_used: step,
                             max_prompt_tokens,
@@ -474,11 +643,14 @@ impl TurnRunner {
                         );
                         break;
                     }
+                    if kind == LlmErrorKind::ContextOverflow {
+                        continue;
+                    }
                     let retry = format!(
-                        "[System: LLM call failed — {message}. Please retry or respond in text.]"
+                        "{LLM_RETRY_PROMPT_PREFIX}{message}. Please retry or respond in text.]"
                     );
                     context.messages.push(Message::user(&retry));
-                    self.log.append("user", json!({"content":retry}));
+                    self.log.append("user", json!({"content":retry}))?;
                     tokio::select! {
                         _ = cancellation.cancelled() => return Err(RunError::Cancelled),
                         _ = tokio::time::sleep(Duration::from_secs(failures as u64 * 2)) => {}
@@ -521,18 +693,22 @@ impl TurnRunner {
                 });
                 context.messages.push(assistant.clone());
                 self.log
-                    .append_visible("assistant", assistant_log(&assistant), None);
+                    .append_visible("assistant", assistant_log(&assistant), None)?;
                 self.stream.publish(
                     &context.session_id,
                     &context.turn_id,
                     "step.ended",
                     json!({"step":step}),
                 );
-                let before = context.messages.len();
-                let messages = std::mem::take(&mut context.messages);
-                context.messages = self.apply_soft_steers(&context, messages);
-                if context.messages.len() > before && !last_step {
-                    continue;
+                // Steers claimed on the final step could never be answered, so
+                // they stay queued for the host's next turn.
+                if !last_step {
+                    let before = context.messages.len();
+                    let messages = std::mem::take(&mut context.messages);
+                    context.messages = self.apply_soft_steers(&context, messages)?;
+                    if context.messages.len() > before {
+                        continue;
+                    }
                 }
                 final_report = Some(RunReport {
                     status: "done".into(),
@@ -578,7 +754,7 @@ impl TurnRunner {
             });
             context.messages.push(assistant.clone());
             self.log
-                .append_visible("assistant", assistant_log(&assistant), None);
+                .append_visible("assistant", assistant_log(&assistant), None)?;
             let (results, doom_summary) = self
                 .run_tool_batch(
                     &context,
@@ -618,7 +794,7 @@ impl TurnRunner {
                 break;
             }
             let messages = std::mem::take(&mut context.messages);
-            context.messages = self.apply_soft_steers(&context, messages);
+            context.messages = self.apply_soft_steers(&context, messages)?;
             self.stream.publish(
                 &context.session_id,
                 &context.turn_id,
@@ -648,16 +824,20 @@ impl TurnRunner {
         Ok(report)
     }
 
-    fn apply_soft_steers(&self, context: &TurnContext, mut messages: Vec<Message>) -> Vec<Message> {
+    fn apply_soft_steers(
+        &self,
+        context: &TurnContext,
+        mut messages: Vec<Message>,
+    ) -> Result<Vec<Message>, RunError> {
         let Some(steers) = &context.steers else {
-            return messages;
+            return Ok(messages);
         };
         for message in steers.claim() {
             let content = message.text_content();
             let attachments = user_message_attachments(&message);
             messages.push(message);
             self.log
-                .append_visible("user", json!({"content":content}), None);
+                .append_visible("user", json!({"content":content}), None)?;
             let mut payload = json!({"content":content});
             if !attachments.is_empty() {
                 payload["attachments"] = Value::Array(attachments);
@@ -669,7 +849,7 @@ impl TurnRunner {
                 payload,
             );
         }
-        messages
+        Ok(messages)
     }
 
     async fn run_tool_batch(
@@ -686,7 +866,7 @@ impl TurnRunner {
         let mut calls = calls.into_iter();
         while let Some(call) = calls.next() {
             if cancellation.is_cancelled() {
-                let _ = self.close_missing_tool_calls(context, &all_calls, &mut BTreeMap::new());
+                self.close_missing_tool_calls(context, &all_calls, &mut BTreeMap::new())?;
                 return Err(RunError::Cancelled);
             }
             let mut slot = ToolSlot::new(call.clone());
@@ -694,7 +874,12 @@ impl TurnRunner {
                 slot.describe = handler.describe(&call.arguments);
                 slot.handler = Some(handler.clone());
             }
-            if doom.track(&call.name, &slot.describe, config.doom_loop_threshold) {
+            if doom.track(
+                &call.name,
+                &slot.describe,
+                &call.arguments,
+                config.doom_loop_threshold,
+            ) {
                 slot.content = "doom loop detected".into();
                 slot.done = true;
                 slot.doom = true;
@@ -813,57 +998,56 @@ impl TurnRunner {
                                 continue;
                             }
                         };
-                        if approval_policy.is_some() {
-                            let mut payload = serde_json::Map::new();
-                            payload.insert("approvalId".into(), json!(id));
-                            payload.insert("callId".into(), json!(call.id));
-                            payload.insert("tool".into(), json!(call.name));
-                            payload.insert("description".into(), json!(description));
-                            payload.insert("reason".into(), json!(reason));
-                            if !domain.is_empty() {
-                                payload.insert("domain".into(), json!(domain));
-                            }
-                            payload.insert("scopeOptions".into(), json!(scope_options));
-                            if let Err(error) = self.stream.publish_checked(
-                                &context.session_id,
-                                &context.turn_id,
-                                "permission.ask",
-                                Value::Object(payload),
-                            ) {
-                                approval.abandon_approval(&id);
-                                slot.content = format!(
-                                    "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
-                                );
-                                slot.err_label = "approval event persist failed".into();
-                                slot.done = true;
-                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                continue;
-                            }
-                        } else {
-                            if let Err(error) = self.stream.publish_checked(
-                                &context.session_id,
-                                &context.turn_id,
-                                "permission.ask",
-                                json!({
-                                    "approvalId":id,"callId":call.id,"tool":call.name,"description":description,
-                                    "reason":reason,"scopeOptions":scope_options,
-                                }),
-                            ) {
-                                approval.abandon_approval(&id);
-                                slot.content = format!(
-                                    "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
-                                );
-                                slot.err_label = "approval event persist failed".into();
-                                slot.done = true;
-                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                continue;
-                            }
+                        let mut payload = json!({
+                            "approvalId": id,
+                            "callId": call.id,
+                            "tool": call.name,
+                            "description": description,
+                            "reason": reason,
+                            "scopeOptions": scope_options,
+                        });
+                        if !domain.is_empty() {
+                            payload["domain"] = json!(domain);
                         }
-                        match approval
-                            .wait_approval_outcome(&id, cancellation.clone())
-                            .await
-                        {
-                            Ok(outcome) if outcome.approved => {
+                        if let Err(error) = self.stream.publish_checked(
+                            &context.session_id,
+                            &context.turn_id,
+                            "permission.ask",
+                            payload,
+                        ) {
+                            approval.abandon_approval(&id);
+                            slot.content = format!(
+                                "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
+                            );
+                            slot.err_label = "approval event persist failed".into();
+                            slot.done = true;
+                            slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                            continue;
+                        }
+                        let wait = approval.wait_approval_outcome(&id, cancellation.clone());
+                        let waited = match config.approval_timeout {
+                            Some(limit) => tokio::time::timeout(limit, wait).await.ok(),
+                            None => Some(wait.await),
+                        };
+                        match waited {
+                            None => {
+                                approval.abandon_approval(&id);
+                                self.stream.publish(
+                                    &context.session_id,
+                                    &context.turn_id,
+                                    "permission.decided",
+                                    json!({"approvalId":id,"approved":false,"scope":"once","reason":"timeout"}),
+                                );
+                                slot.content =
+                                    "Approval timed out without a decision; the tool was not run."
+                                        .into();
+                                slot.content.push_str(TOOL_ERROR_HINT);
+                                slot.err_label = "approval timeout".into();
+                                slot.done = true;
+                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                continue;
+                            }
+                            Some(Ok(outcome)) if outcome.approved => {
                                 approved_via_gate = true;
                                 approved_scope = if outcome.scope.is_empty() {
                                     "once".into()
@@ -876,7 +1060,7 @@ impl TurnRunner {
                                     }
                                 }
                             }
-                            Ok(_) => {
+                            Some(Ok(_)) => {
                                 slot.content = "User rejected this tool call. Do not retry the same command; choose a safer alternative or ask the user.".into();
                                 slot.content.push_str(TOOL_ERROR_HINT);
                                 slot.err_label = "approval rejected".into();
@@ -884,7 +1068,7 @@ impl TurnRunner {
                                 slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
                                 continue;
                             }
-                            Err(error) => {
+                            Some(Err(error)) => {
                                 if cancellation.is_cancelled()
                                     || matches!(error, RunError::Cancelled)
                                 {
@@ -893,12 +1077,14 @@ impl TurnRunner {
                                     slot.err_label = "cancelled".into();
                                     slot.done = true;
                                     slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                    let committed =
-                                        self.commit_tool_results(context, slots.clone()).await;
-                                    let _ = self.close_unfinished_with_messages(
-                                        context, &all_calls, &committed,
-                                    );
-                                    return Err(RunError::Cancelled);
+                                    return Err(self
+                                        .abort_batch(
+                                            context,
+                                            &all_calls,
+                                            slots,
+                                            RunError::Cancelled,
+                                        )
+                                        .await);
                                 }
                                 approval.abandon_approval(&id);
                                 slot.content =
@@ -948,68 +1134,55 @@ impl TurnRunner {
             slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
         }
 
+        let mut interactive = Vec::new();
+        let mut parallel = Vec::new();
         for slot in &slots {
-            let execute = {
-                slot.lock().await.exec
-                    && slot.lock().await.handler.as_ref().is_some_and(|handler| {
-                        handler.classification().kind == agent_core::ToolKind::Interaction
-                    })
-            };
-            if execute {
-                if let Err(error) = self.publish_tool_start(context, slot).await {
-                    let committed = self.commit_tool_results(context, slots.clone()).await;
-                    let _ = self.close_unfinished_with_messages(context, &all_calls, &committed);
-                    return Err(error);
-                }
-                if let Err(error) = self
-                    .execute_tool_slot(context, config, slot, cancellation.clone())
-                    .await
-                {
-                    let committed = self.commit_tool_results(context, slots.clone()).await;
-                    let _ = self.close_unfinished_with_messages(context, &all_calls, &committed);
-                    return Err(error);
-                }
+            let guard = slot.lock().await;
+            if !guard.exec {
+                continue;
+            }
+            let is_interaction = guard.handler.as_ref().is_some_and(|handler| {
+                handler.classification().kind == agent_core::ToolKind::Interaction
+            });
+            drop(guard);
+            if is_interaction {
+                interactive.push(slot.clone());
+            } else {
+                parallel.push(slot.clone());
             }
         }
-        for slot in &slots {
-            let execute = {
-                slot.lock().await.exec
-                    && slot.lock().await.handler.as_ref().is_none_or(|handler| {
-                        handler.classification().kind != agent_core::ToolKind::Interaction
-                    })
-            };
-            if execute {
-                if let Err(error) = self.publish_tool_start(context, slot).await {
-                    let committed = self.commit_tool_results(context, slots.clone()).await;
-                    let _ = self.close_unfinished_with_messages(context, &all_calls, &committed);
-                    return Err(error);
+        for slot in &interactive {
+            let started = self.publish_tool_start(context, slot).await;
+            let outcome = match started {
+                Ok(()) => {
+                    self.execute_tool_slot(context, config, slot, cancellation.clone())
+                        .await
                 }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = outcome {
+                return Err(self.abort_batch(context, &all_calls, slots, error).await);
             }
         }
-        let executions: Vec<_> = slots
+        for slot in &parallel {
+            if let Err(error) = self.publish_tool_start(context, slot).await {
+                return Err(self.abort_batch(context, &all_calls, slots, error).await);
+            }
+        }
+        let executions: Vec<_> = parallel
             .iter()
-            .filter(|slot| {
-                slot.try_lock().expect("tool slot lock").exec
-                    && slot
-                        .try_lock()
-                        .expect("tool slot lock")
-                        .handler
-                        .as_ref()
-                        .is_none_or(|handler| {
-                            handler.classification().kind != agent_core::ToolKind::Interaction
-                        })
-            })
             .map(|slot| self.execute_tool_slot(context, config, slot, cancellation.clone()))
             .collect();
         let results = futures::future::join_all(executions).await;
         let cancelled = results
             .iter()
             .any(|result| matches!(result, Err(RunError::Cancelled)));
-        let messages = self.commit_tool_results(context, slots).await;
         if cancellation.is_cancelled() || cancelled {
-            let _ = self.close_unfinished_with_messages(context, &all_calls, &messages);
-            return Err(RunError::Cancelled);
+            return Err(self
+                .abort_batch(context, &all_calls, slots, RunError::Cancelled)
+                .await);
         }
+        let messages = self.commit_tool_results(context, slots).await?;
         Ok((messages, doom_summary))
     }
 
@@ -1021,19 +1194,83 @@ impl TurnRunner {
         cancellation: CancellationToken,
     ) -> Result<(), RunError> {
         let mut slot = slot.lock().await;
-        let handler = slot.handler.as_ref().expect("executable handler");
+        let Some(handler) = slot.handler.clone() else {
+            let content = format!("unknown tool: {}{}", slot.call.name, TOOL_ERROR_HINT);
+            slot.finish_error("unknown tool".into(), content);
+            return Ok(());
+        };
         let mut tool_context = context.tool_context.clone();
         tool_context.call_id = slot.call.id.clone();
         tool_context.network_approved = slot.network_approved;
         tool_context.approved_domain = slot.approved_domain.clone();
         tool_context.approval_scope = slot.approval_scope.clone();
+        let waits_on_person = handler.classification().kind == agent_core::ToolKind::Interaction;
+        let timeout = handler.timeout().or(if waits_on_person {
+            None
+        } else {
+            config.tool_timeout
+        });
+        let tool_cancellation = cancellation.child_token();
+        let started = std::time::Instant::now();
+        let span = tracing::info_span!(
+            "tool",
+            turn_id = %context.turn_id,
+            call_id = %slot.call.id,
+            tool = %slot.call.name
+        );
         let execution = std::panic::AssertUnwindSafe(handler.execute(
             slot.args.clone(),
             &tool_context,
-            cancellation.clone(),
+            tool_cancellation.clone(),
         ))
-        .catch_unwind()
-        .await;
+        .catch_unwind();
+        let execution = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, execution).await {
+                Ok(execution) => Some(execution),
+                Err(_) => {
+                    tool_cancellation.cancel();
+                    None
+                }
+            },
+            None => Some(execution.await),
+        };
+        let outcome = self.finish_tool_slot(&mut slot, config, execution, timeout, &cancellation);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        span.in_scope(|| {
+            tracing::debug!(duration_ms, error = %slot.err_label, "tool finished");
+        });
+        if slot.done && slot.err_label != "cancelled" {
+            if let Err(error) = self.log.settle(
+                &slot.call.id,
+                &slot.call.name,
+                &slot.content,
+                &slot.err_label,
+            ) {
+                tracing::warn!(%error, call_id = %slot.call.id, "failed to settle tool result");
+            }
+        }
+        outcome
+    }
+
+    fn finish_tool_slot(
+        &self,
+        slot: &mut ToolSlot,
+        config: &RunConfig,
+        execution: Option<std::thread::Result<Result<ToolResult, RunError>>>,
+        timeout: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RunError> {
+        let Some(execution) = execution else {
+            let text = format!("tool timed out after {:?}", timeout.unwrap_or_default());
+            slot.finish_error(
+                "timeout".into(),
+                limit_tool_output(
+                    &format!("{text}{TOOL_ERROR_HINT}"),
+                    config.max_tool_output_chars,
+                ),
+            );
+            return Ok(());
+        };
         let result = match execution {
             Ok(result) => result,
             Err(panic) => {
@@ -1131,7 +1368,7 @@ impl TurnRunner {
         &self,
         context: &TurnContext,
         slots: Vec<Arc<tokio::sync::Mutex<ToolSlot>>>,
-    ) -> Vec<Message> {
+    ) -> Result<Vec<Message>, RunError> {
         let mut messages = vec![];
         for slot in slots {
             let slot = slot.lock().await;
@@ -1204,10 +1441,29 @@ impl TurnRunner {
                 json!({"description":slot.describe,"status":"error","error":truncate(&slot.content, 200)})
             };
             self.log
-                .append_visible("tool_result", data, Some(presentation));
+                .append_visible("tool_result", data, Some(presentation))?;
             messages.push(message);
         }
-        messages
+        Ok(messages)
+    }
+
+    /// Commits whatever finished, then closes every remaining call so the
+    /// model history never keeps an unpaired assistant(tool_calls).
+    async fn abort_batch(
+        &self,
+        context: &TurnContext,
+        calls: &[ToolCall],
+        slots: Vec<Arc<tokio::sync::Mutex<ToolSlot>>>,
+        error: RunError,
+    ) -> RunError {
+        let committed = match self.commit_tool_results(context, slots).await {
+            Ok(committed) => committed,
+            Err(persist) => return persist,
+        };
+        match self.close_unfinished_with_messages(context, calls, &committed) {
+            Ok(_) => error,
+            Err(persist) => persist,
+        }
     }
 
     fn close_unfinished_with_messages(
@@ -1215,7 +1471,7 @@ impl TurnRunner {
         context: &TurnContext,
         calls: &[ToolCall],
         completed: &[Message],
-    ) -> Vec<Message> {
+    ) -> Result<Vec<Message>, RunError> {
         let mut done: BTreeMap<String, usize> = BTreeMap::new();
         for call_id in completed
             .iter()
@@ -1231,7 +1487,7 @@ impl TurnRunner {
         context: &TurnContext,
         calls: &[ToolCall],
         done: &mut BTreeMap<String, usize>,
-    ) -> Vec<Message> {
+    ) -> Result<Vec<Message>, RunError> {
         let mut messages = vec![];
         for call in calls {
             if let Some(remaining) = done.get_mut(&call.id) {
@@ -1254,10 +1510,10 @@ impl TurnRunner {
                 "tool_result",
                 json!({"call_id":call.id,"name":call.name,"output":"cancelled"}),
                 Some(json!({"description":describe,"status":"error","error":"cancelled"})),
-            );
+            )?;
             messages.push(message);
         }
-        messages
+        Ok(messages)
     }
 }
 
@@ -1268,13 +1524,19 @@ struct DoomState {
     patterns: Vec<String>,
 }
 impl DoomState {
-    fn track(&mut self, tool: &str, describe: &str, threshold: usize) -> bool {
+    /// The description alone is lossy (truncated, and often just the target
+    /// path), so the full argument set is part of the key: editing one file
+    /// with different content is progress, not a loop.
+    fn track(&mut self, tool: &str, describe: &str, arguments: &Value, threshold: usize) -> bool {
+        use std::hash::{Hash, Hasher};
         let description = if describe.len() > 200 {
             &describe[..truncate_utf8(describe, 200)]
         } else {
             describe
         };
-        let key = format!("{tool}\0{description}");
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tool_input_key(arguments).hash(&mut hasher);
+        let key = format!("{tool}\0{description}\0{:016x}", hasher.finish());
         if self.last_key == key {
             self.streak += 1;
         } else {
@@ -1557,6 +1819,19 @@ fn compact_messages(
     if !pressure {
         return messages;
     }
+    shrink_messages(messages, config)
+}
+
+/// Compaction without the pressure check, for when the provider has already
+/// rejected the prompt as too long.
+fn force_compact_messages(messages: Vec<Message>, config: &RunConfig) -> Vec<Message> {
+    if messages.len() <= 1 {
+        return messages;
+    }
+    shrink_messages(keep_complete_tool_pairs(messages), config)
+}
+
+fn shrink_messages(mut messages: Vec<Message>, config: &RunConfig) -> Vec<Message> {
     let protected = recent_tool_call_ids(&messages, config.keep_recent_tool_steps);
     messages = dedup_tool_results(messages);
     messages = prune_tool_results(messages, config.tool_truncate_chars, &protected);
@@ -2260,7 +2535,9 @@ mod extended_compaction_tests {
         ];
         let completed = vec![tool_result_message("shared", "read_file", "done", &[])];
         let context = TurnContext::minimal("mock/model");
-        let missing = runner.close_unfinished_with_messages(&context, &calls, &completed);
+        let missing = runner
+            .close_unfinished_with_messages(&context, &calls, &completed)
+            .unwrap();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].name.as_deref(), Some("write"));
         let events = stream.events();
@@ -2409,5 +2686,364 @@ mod extended_compaction_tests {
             message
         }]);
         assert_eq!(with_image - plain, 1600);
+    }
+}
+
+#[cfg(test)]
+mod loop_robustness_tests {
+    use super::*;
+    use crate::trace::{TraceChatProvider, TraceEventSink, TraceTurnLog};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTool {
+        name: String,
+        runs: Arc<AtomicUsize>,
+        delay_ms: u64,
+    }
+    #[async_trait]
+    impl ToolHandler for CountingTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn schema(&self) -> Tool {
+            Tool {
+                name: self.name.clone(),
+                description: None,
+                parameters: json!({"type":"object"}),
+            }
+        }
+        fn classification(&self) -> agent_core::ToolClassification {
+            agent_core::ToolClassification {
+                kind: agent_core::ToolKind::Utility,
+                access: vec![],
+                trust: agent_core::ToolTrust::TrustedLocal,
+            }
+        }
+        async fn execute(
+            &self,
+            _arguments: Value,
+            _context: &agent_core::ToolContext,
+            cancellation: CancellationToken,
+        ) -> Result<ToolResult, RunError> {
+            if self.delay_ms > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(self.delay_ms)) => {}
+                    _ = cancellation.cancelled() => return Err(RunError::Cancelled),
+                }
+            }
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult {
+                content: format!("{}-ok", self.name),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct FailingLog {
+        fail_kind: String,
+        settled: std::sync::Mutex<Vec<String>>,
+    }
+    impl TurnLog for FailingLog {
+        fn append(&self, typ: &str, _data: Value) -> Result<(), RunError> {
+            if typ == self.fail_kind {
+                return Err(RunError::Persistence("disk full".into()));
+            }
+            Ok(())
+        }
+        fn settle(&self, call_id: &str, _: &str, _: &str, _: &str) -> Result<(), RunError> {
+            self.settled.lock().unwrap().push(call_id.into());
+            Ok(())
+        }
+    }
+
+    fn runner_with(
+        responses: Vec<Result<ChatResponse, RunError>>,
+        log: Arc<dyn TurnLog>,
+        tools: Vec<Arc<dyn ToolHandler>>,
+    ) -> (TurnRunner, Arc<TraceChatProvider>) {
+        let provider = Arc::new(TraceChatProvider::with_results(responses));
+        let mut registry = ToolRegistry::default();
+        for tool in tools {
+            registry.register(tool);
+        }
+        (
+            TurnRunner {
+                provider: provider.clone(),
+                stream: Arc::new(TraceEventSink::default()),
+                log,
+                registry,
+                approval: None,
+                observer: None,
+            },
+            provider,
+        )
+    }
+
+    struct ScriptedProvider {
+        results: std::sync::Mutex<std::collections::VecDeque<Result<ChatResponse, RunError>>>,
+        hang_first: bool,
+        calls: AtomicUsize,
+        prompt_bytes: std::sync::Mutex<Vec<usize>>,
+    }
+    impl ScriptedProvider {
+        fn new(results: Vec<Result<ChatResponse, RunError>>, hang_first: bool) -> Arc<Self> {
+            Arc::new(Self {
+                results: std::sync::Mutex::new(results.into()),
+                hang_first,
+                calls: AtomicUsize::new(0),
+                prompt_bytes: std::sync::Mutex::new(vec![]),
+            })
+        }
+    }
+    #[async_trait]
+    impl ChatProvider for ScriptedProvider {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+            _cancellation: CancellationToken,
+        ) -> Result<ChatResponse, RunError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.prompt_bytes
+                .lock()
+                .unwrap()
+                .push(messages_byte_size(&request.messages));
+            if call == 0 && self.hang_first {
+                std::future::pending::<()>().await;
+            }
+            self.results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(TraceChatProvider::text("done")))
+        }
+    }
+    fn scripted_runner(provider: Arc<ScriptedProvider>) -> TurnRunner {
+        TurnRunner {
+            provider,
+            stream: Arc::new(TraceEventSink::default()),
+            log: Arc::new(TraceTurnLog::default()),
+            registry: ToolRegistry::default(),
+            approval: None,
+            observer: None,
+        }
+    }
+
+    #[test]
+    fn doom_detection_keys_on_arguments_not_just_the_description() {
+        let mut doom = DoomState::default();
+        for index in 0..5 {
+            assert!(!doom.track(
+                "edit",
+                "edit src/lib.rs",
+                &json!({"path":"src/lib.rs","new":format!("v{index}")}),
+                3
+            ));
+        }
+        let mut doom = DoomState::default();
+        let same = json!({"path":"src/lib.rs","new":"v1"});
+        assert!(!doom.track("edit", "edit src/lib.rs", &same, 3));
+        assert!(!doom.track("edit", "edit src/lib.rs", &same, 3));
+        assert!(doom.track("edit", "edit src/lib.rs", &same, 3));
+    }
+
+    #[test]
+    fn provider_messages_are_classified_by_what_retrying_can_fix() {
+        assert_eq!(
+            RunError::from_llm_message("HTTP 401: invalid api key").llm_kind(),
+            LlmErrorKind::Fatal
+        );
+        assert_eq!(
+            RunError::from_llm_message("This model's maximum context length is 8192 tokens")
+                .llm_kind(),
+            LlmErrorKind::ContextOverflow
+        );
+        assert_eq!(
+            RunError::Llm("prompt is too long: 210000 tokens".into()).llm_kind(),
+            LlmErrorKind::ContextOverflow
+        );
+        assert_eq!(
+            RunError::from_llm_message("503 overloaded").llm_kind(),
+            LlmErrorKind::Retryable
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_llm_error_fails_the_turn_without_retrying() {
+        let provider = ScriptedProvider::new(
+            vec![
+                Err(RunError::from_llm_message("HTTP 401: invalid api key")),
+                Ok(TraceChatProvider::text("never")),
+            ],
+            false,
+        );
+        let report = scripted_runner(provider.clone())
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    max_llm_failures: 3,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status, "failed");
+        assert!(report.summary.contains("cannot be retried"));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn context_overflow_compacts_and_retries_with_a_smaller_prompt() {
+        let provider = ScriptedProvider::new(
+            vec![
+                Err(RunError::ContextOverflow("prompt is too long".into())),
+                Ok(TraceChatProvider::text("fits now")),
+            ],
+            false,
+        );
+        let mut context = TurnContext::minimal("mock/model");
+        for index in 0..8 {
+            context
+                .messages
+                .push(Message::user(format!("{index}{}", "x".repeat(4_000))));
+            context.messages.push(Message::new(
+                Role::Assistant,
+                text_parts(&format!("{index}{}", "y".repeat(4_000))),
+            ));
+        }
+        context.messages.push(Message::user("latest question"));
+        let report = scripted_runner(provider.clone())
+            .run(context, RunConfig::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(report.status, "done");
+        let sizes = provider.prompt_bytes.lock().unwrap().clone();
+        assert_eq!(sizes.len(), 2);
+        assert!(sizes[1] < sizes[0], "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn hung_llm_call_times_out_and_is_retried() {
+        let provider = ScriptedProvider::new(vec![Ok(TraceChatProvider::text("second try"))], true);
+        let report = scripted_runner(provider.clone())
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    max_llm_failures: 3,
+                    llm_call_timeout: Some(Duration::from_millis(20)),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status, "done");
+        assert_eq!(report.summary, "second try");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_assistant_append_aborts_before_any_tool_side_effect() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tool: Arc<dyn ToolHandler> = Arc::new(CountingTool {
+            name: "write".into(),
+            runs: runs.clone(),
+            delay_ms: 0,
+        });
+        let log = Arc::new(FailingLog {
+            fail_kind: "assistant".into(),
+            ..Default::default()
+        });
+        let (runner, _) = runner_with(
+            vec![Ok(TraceChatProvider::tool_call("c1", "write"))],
+            log,
+            vec![tool],
+        );
+        let error = runner
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RunError::Persistence(_)));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn every_finished_tool_is_settled_before_the_batch_commits() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tools: Vec<Arc<dyn ToolHandler>> = vec![
+            Arc::new(CountingTool {
+                name: "fast".into(),
+                runs: runs.clone(),
+                delay_ms: 0,
+            }),
+            Arc::new(CountingTool {
+                name: "slow".into(),
+                runs: runs.clone(),
+                delay_ms: 20,
+            }),
+        ];
+        let log = Arc::new(FailingLog::default());
+        let (runner, _) = runner_with(
+            vec![
+                Ok(TraceChatProvider::parallel_tool_calls(&[
+                    ("c-slow", "slow"),
+                    ("c-fast", "fast"),
+                ])),
+                Ok(TraceChatProvider::text("done")),
+            ],
+            log.clone(),
+            tools,
+        );
+        runner
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *log.settled.lock().unwrap(),
+            vec!["c-fast".to_string(), "c-slow".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_timeout_becomes_a_tool_error_not_a_hang() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tool: Arc<dyn ToolHandler> = Arc::new(CountingTool {
+            name: "slow".into(),
+            runs: runs.clone(),
+            delay_ms: 5_000,
+        });
+        let log = Arc::new(TraceTurnLog::default());
+        let (runner, provider) = runner_with(
+            vec![
+                Ok(TraceChatProvider::tool_call("c1", "slow")),
+                Ok(TraceChatProvider::text("done")),
+            ],
+            log,
+            vec![tool],
+        );
+        let report = runner
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig {
+                    tool_timeout: Some(Duration::from_millis(20)),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status, "done");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        let second = provider.exchanges()[1].request.to_string();
+        assert!(second.contains("tool timed out after 20ms"));
     }
 }

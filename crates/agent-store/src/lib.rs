@@ -1,7 +1,6 @@
 use std::{
-    collections::BTreeMap,
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -26,6 +25,28 @@ pub enum StoreError {
     InvalidJournalEntry(String),
 }
 
+const TOOL_SETTLED: &str = "tool.settled";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunWaiting {
+    Approval { approval_id: String },
+    Input { call_id: String },
+}
+
+/// Execution ownership of a run. A live lease means some process is still
+/// driving the run, so startup recovery must leave it alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLease {
+    pub owner_id: String,
+    pub lease_until: Option<u64>,
+    pub attempt: u32,
+}
+impl RunLease {
+    pub fn is_live(&self, now: u64) -> bool {
+        !self.owner_id.is_empty() && self.lease_until.is_some_and(|until| until > now)
+    }
+}
+
 pub struct SqliteRunStore {
     conn: Mutex<Connection>,
 }
@@ -46,6 +67,7 @@ impl SqliteRunStore {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
                 applied_at INTEGER NOT NULL
@@ -142,14 +164,47 @@ impl SqliteRunStore {
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?1)",
             [now_millis()],
         )?;
+        let columns: Vec<String> = {
+            let mut statement = conn.prepare("PRAGMA table_info(runs)")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (column, ddl) in [
+            ("owner_id", "ALTER TABLE runs ADD COLUMN owner_id TEXT"),
+            (
+                "lease_until",
+                "ALTER TABLE runs ADD COLUMN lease_until INTEGER",
+            ),
+            (
+                "attempt",
+                "ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !columns.iter().any(|existing| existing == column) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, ?1)",
+            [now_millis()],
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
+    /// A panic while holding the lock drops any open transaction (rolling it
+    /// back), so the connection itself stays usable and poisoning is cleared.
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|poisoned| {
+            self.conn.clear_poison();
+            poisoned.into_inner()
+        })
+    }
+
     pub fn create_run(&self, run: &RunRecord) -> Result<RunRecord, StoreError> {
         let request_json = serde_json::to_string(&run.request)?;
-        let mut conn = self.conn.lock().expect("run store lock");
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         let existing = run_by_column(&tx, "command_id", &run.command_id)?;
         if let Some(existing) = existing {
@@ -166,25 +221,119 @@ impl SqliteRunStore {
         Ok(run.clone())
     }
     pub fn get(&self, run_id: &str) -> Result<RunRecord, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         run_by_column(&conn, "id", run_id)?.ok_or_else(|| StoreError::NotFound(run_id.into()))
     }
     pub fn get_by_command(&self, command_id: &str) -> Result<Option<RunRecord>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         run_by_column(&conn, "command_id", command_id)
     }
-    pub fn mark_running(&self, run_id: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
-        conn.execute(
-            "UPDATE runs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND result_json IS NULL",
+    /// Starts one execution attempt: the caller owns the run until
+    /// `lease_until` (epoch millis) unless it renews the lease.
+    pub fn claim_run(
+        &self,
+        run_id: &str,
+        owner_id: &str,
+        lease_until: u64,
+    ) -> Result<RunLease, StoreError> {
+        let run = self.get(run_id)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE runs SET owner_id = ?2, lease_until = ?3, attempt = attempt + 1 WHERE id = ?1",
+            params![run_id, owner_id, lease_until],
+        )?;
+        let attempt: u32 =
+            tx.query_row("SELECT attempt FROM runs WHERE id = ?1", [run_id], |row| {
+                row.get(0)
+            })?;
+        insert_journal_tx(
+            &tx,
+            &run,
+            NewJournalEntry {
+                kind: "run.attempt".into(),
+                payload: serde_json::json!({"attempt":attempt,"ownerId":owner_id}),
+                model: false,
+                timeline: false,
+            },
+        )?;
+        tx.commit()?;
+        Ok(RunLease {
+            owner_id: owner_id.into(),
+            lease_until: Some(lease_until),
+            attempt,
+        })
+    }
+
+    /// Extends the lease only while this owner still holds an unfinished run.
+    pub fn renew_lease(
+        &self,
+        run_id: &str,
+        owner_id: &str,
+        lease_until: u64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn().execute(
+            "UPDATE runs SET lease_until = ?3 WHERE id = ?1 AND owner_id = ?2 AND result_json IS NULL",
+            params![run_id, owner_id, lease_until],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn lease(&self, run_id: &str) -> Result<RunLease, StoreError> {
+        self.conn()
+            .query_row(
+                "SELECT COALESCE(owner_id, ''), lease_until, attempt FROM runs WHERE id = ?1",
+                [run_id],
+                |row| {
+                    Ok(RunLease {
+                        owner_id: row.get(0)?,
+                        lease_until: row.get(1)?,
+                        attempt: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(run_id.into()))
+    }
+
+    /// Only an accepted run starts running; a cancel that already landed wins.
+    pub fn mark_running(&self, run_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE runs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'accepted' AND result_json IS NULL",
             params![run_id, now_millis()],
         )?;
-        Ok(())
+        Ok(changed > 0)
+    }
+
+    /// Terminates a run that no task is executing: status, result and the
+    /// terminal timeline event commit together so waiters always see an end.
+    /// Writes the terminal result and its timeline event in one transaction,
+    /// unless the run already has a result.
+    pub fn finish_with_event(
+        &self,
+        result: &RunResult,
+        event: NewJournalEntry,
+    ) -> Result<bool, StoreError> {
+        let run = self.get(&result.run_id)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE runs SET status = ?2, result_json = ?3, updated_at = ?4, lease_until = NULL WHERE id = ?1 AND result_json IS NULL",
+            params![result.run_id, result.status, serde_json::to_string(result)?, now_millis()],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        insert_journal_tx(&tx, &run, event)?;
+        tx.commit()?;
+        Ok(true)
     }
     pub fn finish(&self, result: &RunResult) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let changed = conn.execute(
-            "UPDATE runs SET status = ?2, result_json = ?3, updated_at = ?4 WHERE id = ?1 AND result_json IS NULL",
+            "UPDATE runs SET status = ?2, result_json = ?3, updated_at = ?4, lease_until = NULL WHERE id = ?1 AND result_json IS NULL",
             params![result.run_id, result.status, serde_json::to_string(result)?, now_millis()],
         )?;
         if changed == 0 {
@@ -207,7 +356,7 @@ impl SqliteRunStore {
         })
     }
     pub fn list_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT id, command_id, request_json, status, result_json, created_at, updated_at, provider_snapshot_json, model_profile_json FROM runs ORDER BY id",
         )?;
@@ -248,7 +397,7 @@ impl SqliteRunStore {
         Ok(runs)
     }
     pub fn reopen_run(&self, run_id: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let changed = conn.execute(
             "UPDATE runs SET status = 'running', result_json = NULL, updated_at = ?2 WHERE id = ?1 AND status IN ('cancelled', 'failed')",
             params![run_id, now_millis()],
@@ -259,7 +408,7 @@ impl SqliteRunStore {
         Ok(())
     }
     pub fn set_status(&self, run_id: &str, status: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         conn.execute(
             "UPDATE runs SET status = ?2, updated_at = ?3 WHERE id = ?1 AND result_json IS NULL",
             params![run_id, status, now_millis()],
@@ -276,13 +425,87 @@ impl SqliteRunStore {
         self.append_journal(run_id, kind, payload.clone(), false, true)
     }
 
+    /// Internal-only record (neither model history nor timeline) written when a
+    /// tool finishes, before the batch commits its results in call order.
+    pub fn settle_tool_result(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        name: &str,
+        output: &str,
+        error: &str,
+    ) -> Result<(), StoreError> {
+        self.append_journal(
+            run_id,
+            TOOL_SETTLED,
+            serde_json::json!({"call_id":call_id,"name":name,"output":output,"error":error}),
+            false,
+            false,
+        )
+        .map(|_| ())
+    }
+
+    /// Settled tool outcomes keyed by call id, latest invocation last.
+    pub fn settled_tool_results(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT payload_json FROM event_journal WHERE run_id=?1 AND type=?2 ORDER BY run_seq",
+        )?;
+        let rows = statement.query_map(params![run_id, TOOL_SETTLED], |row| {
+            let payload: String = row.get(0)?;
+            parse_json_column(0, &payload)
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Approval ids asked in this run's journal that never got a decision.
+    pub fn open_approvals(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        let events = self.journal(run_id, 0)?;
+        Ok(unanswered(
+            &events,
+            ("permission.ask", "approvalId"),
+            |event| {
+                (event.kind == "permission.decided")
+                    .then(|| event.payload["approvalId"].as_str())
+                    .flatten()
+            },
+        ))
+    }
+
+    /// ask_user call ids that are still waiting for an answer.
+    pub fn open_questions(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        let events = self.journal(run_id, 0)?;
+        Ok(unanswered(
+            &events,
+            ("ask_user.pending", "callId"),
+            |event| match event.kind.as_str() {
+                "tool_result" => event.payload["call_id"].as_str(),
+                "ask_user.expired" => event.payload["callId"].as_str(),
+                _ => None,
+            },
+        ))
+    }
+
+    /// What an unfinished run is blocked on: the oldest undecided approval,
+    /// else the oldest unanswered ask_user.
+    pub fn waiting_for(&self, run_id: &str) -> Result<Option<RunWaiting>, StoreError> {
+        if let Some(approval_id) = self.open_approvals(run_id)?.into_iter().next() {
+            return Ok(Some(RunWaiting::Approval { approval_id }));
+        }
+        Ok(self
+            .open_questions(run_id)?
+            .into_iter()
+            .next()
+            .map(|call_id| RunWaiting::Input { call_id }))
+    }
+
     pub fn accept_run(
         &self,
         run: &RunRecord,
         initial: Vec<NewJournalEntry>,
     ) -> Result<RunRecord, StoreError> {
         let request_json = serde_json::to_string(&run.request)?;
-        let mut conn = self.conn.lock().expect("run store lock");
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         let existing = run_by_column(&tx, "command_id", &run.command_id)?;
         if let Some(existing) = existing {
@@ -328,7 +551,7 @@ impl SqliteRunStore {
         entries: Vec<NewJournalEntry>,
     ) -> Result<Vec<JournalEntry>, StoreError> {
         let run = self.get(run_id)?;
-        let mut conn = self.conn.lock().expect("run store lock");
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         let committed = entries
             .into_iter()
@@ -378,7 +601,7 @@ impl SqliteRunStore {
     }
 
     pub fn journal(&self, run_id: &str, after: u64) -> Result<Vec<JournalEntry>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE run_id = ?1 AND run_seq > ?2 AND flags & ?3 != 0 ORDER BY run_seq",
         )?;
@@ -390,7 +613,7 @@ impl SqliteRunStore {
     }
 
     pub fn journal_entry(&self, id: u64) -> Result<Option<JournalEntry>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         conn.query_row(
             "SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE id=?1",
             [id],
@@ -401,7 +624,7 @@ impl SqliteRunStore {
     }
 
     pub fn model_history(&self, run_id: &str) -> Result<Vec<ModelHistoryEntry>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT run_id,model_ordinal,type,payload_json FROM event_journal WHERE run_id = ?1 AND flags & ?2 != 0 AND type IN ('user','assistant','tool_call','tool_result') ORDER BY model_ordinal",
         )?;
@@ -429,7 +652,7 @@ impl SqliteRunStore {
 
     pub fn timeline_entries(&self, query: &TimelineQuery) -> Result<Vec<JournalEntry>, StoreError> {
         let limit = query.limit.clamp(1, 500);
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let run_filter = query.run_id.as_deref().unwrap_or_default();
         let (sql, ascending) = if query.before.is_some() {
             ("SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE session_id=?1 AND flags & ?2 != 0 AND (?3='' OR run_id=?3) AND id<?4 ORDER BY id DESC LIMIT ?5", false)
@@ -475,7 +698,7 @@ impl SqliteRunStore {
     }
 
     pub fn journal_by_kind(&self, kind: &str) -> Result<Vec<JournalEntry>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT id,session_id,run_id,run_seq,model_ordinal,type,schema_version,flags,payload_json,created_at FROM event_journal WHERE type=?1 AND flags & ?2 != 0 ORDER BY id",
         )?;
@@ -484,7 +707,7 @@ impl SqliteRunStore {
     }
 
     pub fn session_journal_high_water(&self, session_id: &str) -> Result<u64, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         Ok(conn.query_row(
             "SELECT COALESCE(MAX(id),0) FROM event_journal WHERE session_id=?1 AND flags & ?2 != 0",
             params![session_id, JOURNAL_TIMELINE],
@@ -497,7 +720,7 @@ impl SqliteRunStore {
         run_id: &str,
         checkpoint: &agent_core::AgentCheckpoint,
     ) -> Result<(), StoreError> {
-        self.conn.lock().expect("run store lock").execute(
+        self.conn().execute(
             "INSERT INTO compaction_checkpoints(session_id, run_id, data_json, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id) DO UPDATE SET run_id = excluded.run_id, data_json = excluded.data_json, updated_at = excluded.updated_at",
             params![checkpoint.session_id, run_id, serde_json::to_string(checkpoint)?, now_millis()],
         )?;
@@ -512,7 +735,7 @@ impl SqliteRunStore {
     ) -> Result<bool, StoreError> {
         let run = self.get(run_id)?;
         let data_json = serde_json::to_string(checkpoint)?;
-        let mut conn = self.conn.lock().expect("run store lock");
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         let changed = if let Some(expected) = expected {
             tx.execute(
@@ -548,7 +771,7 @@ impl SqliteRunStore {
         &self,
         session_id: &str,
     ) -> Result<Option<agent_core::AgentCheckpoint>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         Ok(conn
             .query_row(
                 "SELECT data_json FROM compaction_checkpoints WHERE session_id = ?1",
@@ -568,7 +791,7 @@ impl SqliteRunStore {
     }
     pub fn delete_session(&self, session_id: &str) -> Result<(), StoreError> {
         let runs = self.runs_in_session(session_id)?;
-        let mut conn = self.conn.lock().expect("run store lock");
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         for run in runs {
             tx.execute("DELETE FROM journal_outbox WHERE run_id=?1", [&run.id])?;
@@ -584,14 +807,14 @@ impl SqliteRunStore {
     }
 
     pub fn delete_checkpoint(&self, session_id: &str) -> Result<(), StoreError> {
-        self.conn.lock().expect("run store lock").execute(
+        self.conn().execute(
             "DELETE FROM compaction_checkpoints WHERE session_id = ?1",
             [session_id],
         )?;
         Ok(())
     }
     pub fn acknowledge_outbox(&self, run_id: &str, event_seq: u64) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let changed = conn.execute(
             "UPDATE journal_outbox SET published_at = ?3 WHERE run_id = ?1 AND event_seq = ?2 AND published_at IS NULL",
             params![run_id, event_seq, now_millis()],
@@ -611,7 +834,7 @@ impl SqliteRunStore {
         }
     }
     pub fn outbox_entries(&self, limit: usize) -> Result<Vec<JournalEntry>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT e.id,e.session_id,e.run_id,e.run_seq,e.model_ordinal,e.type,e.schema_version,e.flags,e.payload_json,e.created_at FROM journal_outbox o JOIN event_journal e ON e.id=o.journal_id WHERE o.published_at IS NULL ORDER BY e.run_id,e.run_seq LIMIT ?1",
         )?;
@@ -619,167 +842,40 @@ impl SqliteRunStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
     pub fn pending_outbox(&self) -> Result<Vec<(String, u64)>, StoreError> {
-        let conn = self.conn.lock().expect("run store lock");
+        let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT run_id,event_seq FROM journal_outbox WHERE published_at IS NULL ORDER BY run_id,event_seq",
         )?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
-    fn resolve_recovery_turn_id(&self, turn_id: &str) -> Option<String> {
+    /// Run id for either a run id or an external (product) turn id.
+    pub fn run_id_for_turn(&self, turn_id: &str) -> Result<Option<String>, StoreError> {
         if let Ok(run) = self.get(turn_id) {
-            return Some(run.id);
+            return Ok(Some(run.id));
         }
-        self.list_runs()
-            .ok()?
+        Ok(self
+            .list_runs()?
             .into_iter()
             .find(|run| run.request.external_turn_id == turn_id)
-            .map(|run| run.id)
+            .map(|run| run.id))
     }
 }
-impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
-    fn turns_by_status(&self, status: &str) -> Vec<agent_runtime::recovery::TurnRecord> {
-        self.list_runs()
-            .unwrap_or_else(|error| {
-                eprintln!("list runs for recovery: {error}");
-                vec![]
-            })
-            .into_iter()
-            .map(|run| {
-                let recovery_status = if run.status == "accepted" {
-                    "running".into()
-                } else {
-                    run.status.clone()
-                };
-                agent_runtime::recovery::TurnRecord {
-                    id: run.id,
-                    session_id: run.request.external_session_id,
-                    agent_id: run.request.agent_id,
-                    goal: run.request.goal,
-                    status: recovery_status,
-                    nested: run.request.agent_mode == "subagent",
-                }
-            })
-            .filter(|turn| status.is_empty() || turn.status == status)
-            .collect()
-    }
-    fn update_turn_status(&self, id: &str, status: &str) {
-        if let Err(error) = self.set_status(id, status) {
-            eprintln!("update recovered run status: {error}");
-        }
-    }
-    fn pending_approvals(&self) -> Vec<agent_runtime::recovery::ApprovalRecord> {
-        vec![]
-    }
-    fn update_approval_status(&self, _id: &str, _status: &str) {}
-    fn turn_log_goal(&self, turn_id: &str) -> Option<String> {
-        let entries = self.model_history(turn_id).ok()?;
-        for entry in entries {
-            if entry.kind != "user" {
-                continue;
-            }
-            let content = entry.data["content"].as_str().unwrap_or_default();
-            if !content.is_empty() {
-                return Some(content.to_string());
-            }
-        }
-        None
-    }
-    fn entries(&self, turn_id: &str) -> Vec<Value> {
-        self.model_history(turn_id)
-            .unwrap_or_else(|error| {
-                eprintln!("load run turn log for recovery: {error}");
-                vec![]
-            })
-            .into_iter()
-            .map(|entry| serde_json::json!({"type":entry.kind,"data":entry.data}))
-            .collect()
-    }
-    fn append(&self, turn_id: &str, kind: &str, mut data: Value) {
-        if kind == "tool_result" {
-            let error = data["output"].as_str().unwrap_or("process restarted");
-            data["presentation"] = serde_json::json!({
-                "status":"error",
-                "error":error,
-            });
-            let call_id = data["call_id"].as_str().unwrap_or_default().to_owned();
-            if let Ok(entries) = self.journal(turn_id, 0) {
-                if let Some(input) = entries.iter().rev().find_map(|entry| {
-                    if entry.kind == "tool.running" && entry.payload["callId"] == call_id {
-                        entry.payload.get("input").cloned()
-                    } else {
-                        None
-                    }
-                }) {
-                    data["presentation"]["input"] = input;
-                }
-            }
-            if data["presentation"].get("input").is_none() {
-                if let Ok(entries) = self.model_history(turn_id) {
-                    if let Some(arguments) = entries.iter().rev().find_map(|entry| {
-                        entry.data["tool_calls"]
-                            .as_array()?
-                            .iter()
-                            .find_map(|call| {
-                                if call["id"] == call_id {
-                                    call.get("arguments").cloned()
-                                } else {
-                                    None
-                                }
-                            })
-                    }) {
-                        data["presentation"]["input"] = arguments;
-                    }
-                }
-            }
-        }
-        if let Err(error) = self.append_visible_model(turn_id, kind, &data) {
-            eprintln!("append recovery turn log: {error}");
-        }
-    }
-    fn create_turn(&self, turn: agent_runtime::recovery::TurnRecord) {
-        self.update_turn_status(&turn.id, &turn.status);
-    }
-    fn end_turn(&self, id: &str, status: &str) {
-        self.update_turn_status(id, status);
-    }
-    fn sessions(&self) -> Vec<agent_runtime::recovery::SessionRecord> {
-        let runs = self.list_runs().unwrap_or_default();
-        let mut sessions: BTreeMap<String, agent_runtime::recovery::SessionRecord> =
-            BTreeMap::new();
-        for run in runs {
-            let status = if matches!(run.status.as_str(), "accepted" | "running") {
-                "active"
-            } else if matches!(run.status.as_str(), "failed" | "cancelled" | "timeout") {
-                "failed"
-            } else {
-                "completed"
-            };
-            let session = sessions
-                .entry(run.request.external_session_id.clone())
-                .or_insert_with(|| agent_runtime::recovery::SessionRecord {
-                    id: run.request.external_session_id,
-                    content: run.request.goal.clone(),
-                    status: status.into(),
-                });
-            if status == "active" || (status == "failed" && session.status != "active") {
-                session.status = status.into();
-            }
-        }
-        sessions.into_values().collect()
-    }
-    fn session(&self, id: &str) -> Option<agent_runtime::recovery::SessionRecord> {
-        self.sessions().into_iter().find(|session| session.id == id)
-    }
-    fn update_session_status(&self, _id: &str, _status: &str) {
-        // ProductSession belongs to danmo-work; agent only synthesizes the
-        // recovery view and never persists product session state.
-    }
-    fn resolve_turn_id(&self, turn_id: &str) -> String {
-        self.resolve_recovery_turn_id(turn_id)
-            .unwrap_or_else(|| turn_id.to_string())
-    }
+fn unanswered<'a>(
+    events: &'a [JournalEntry],
+    (ask_kind, ask_key): (&str, &str),
+    answer: impl Fn(&'a JournalEntry) -> Option<&'a str>,
+) -> Vec<String> {
+    let answered: std::collections::BTreeSet<&str> = events.iter().filter_map(answer).collect();
+    events
+        .iter()
+        .filter(|event| event.kind == ask_kind)
+        .filter_map(|event| event.payload[ask_key].as_str())
+        .filter(|id| !id.is_empty() && !answered.contains(id))
+        .map(str::to_owned)
+        .collect()
 }
+
 fn insert_journal_tx(
     tx: &rusqlite::Transaction<'_>,
     run: &RunRecord,
@@ -943,6 +1039,68 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_while_holding_the_connection_does_not_brick_the_store() {
+        let store = SqliteRunStore::in_memory().unwrap();
+        store.create_run(&run("cmd-poison")).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut conn = store.conn();
+            let tx = conn.transaction().unwrap();
+            tx.execute("DELETE FROM runs", []).unwrap();
+            panic!("writer crashed mid-transaction");
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(store.list_runs().unwrap().len(), 1);
+        store
+            .create_run(&RunRecord {
+                id: "run-2".into(),
+                ..run("cmd-after")
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn journal_tells_which_approvals_and_questions_are_still_open() {
+        let store = SqliteRunStore::in_memory().unwrap();
+        store.create_run(&run("cmd-wait")).unwrap();
+        assert_eq!(store.waiting_for("run-1").unwrap(), None);
+        for (kind, payload) in [
+            ("permission.ask", json!({"approvalId":"a1"})),
+            ("permission.ask", json!({"approvalId":"a2"})),
+            ("permission.decided", json!({"approvalId":"a1"})),
+            ("ask_user.pending", json!({"callId":"ask-1"})),
+            ("ask_user.pending", json!({"callId":"ask-2"})),
+            ("ask_user.expired", json!({"callId":"ask-2"})),
+        ] {
+            store.append_ui_event("run-1", kind, &payload).unwrap();
+        }
+        assert_eq!(store.open_approvals("run-1").unwrap(), vec!["a2"]);
+        assert_eq!(store.open_questions("run-1").unwrap(), vec!["ask-1"]);
+        assert_eq!(
+            store.waiting_for("run-1").unwrap(),
+            Some(RunWaiting::Approval {
+                approval_id: "a2".into()
+            })
+        );
+        store
+            .append_ui_event("run-1", "permission.decided", &json!({"approvalId":"a2"}))
+            .unwrap();
+        assert_eq!(
+            store.waiting_for("run-1").unwrap(),
+            Some(RunWaiting::Input {
+                call_id: "ask-1".into()
+            })
+        );
+        store
+            .append_visible_model(
+                "run-1",
+                "tool_result",
+                &json!({"call_id":"ask-1","output":"yes"}),
+            )
+            .unwrap();
+        assert_eq!(store.waiting_for("run-1").unwrap(), None);
+    }
+
+    #[test]
     fn startup_adds_provider_snapshot_to_v1_database() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agent.db");
@@ -1099,18 +1257,16 @@ mod tests {
     }
 
     #[test]
-    fn recovery_resolves_product_child_turn_id_to_run_id() {
-        use agent_runtime::recovery::RecoveryStore;
+    fn product_turn_ids_resolve_to_run_ids() {
         let store = SqliteRunStore::in_memory().unwrap();
         let mut child = run("child-command");
         child.id = "run-child-1".into();
-        child.request.external_session_id = "session-1".into();
         child.request.external_turn_id = "turn-child-1".into();
-        child.request.agent_mode = "subagent".into();
         store.create_run(&child).unwrap();
-        assert_eq!(store.resolve_turn_id("turn-child-1"), "run-child-1");
-        assert_eq!(store.resolve_turn_id("run-child-1"), "run-child-1");
-        assert_eq!(store.resolve_turn_id("missing"), "missing");
+        let resolve = |id| store.run_id_for_turn(id).unwrap();
+        assert_eq!(resolve("turn-child-1").as_deref(), Some("run-child-1"));
+        assert_eq!(resolve("run-child-1").as_deref(), Some("run-child-1"));
+        assert_eq!(resolve("missing"), None);
     }
     #[test]
     fn persists_idempotent_run_events_results_and_outbox() {

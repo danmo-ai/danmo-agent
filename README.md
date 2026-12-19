@@ -451,7 +451,7 @@ println!("{}", checkpoint.summary);
 
 `danmo-work` 拥有 models.dev v2 provider/model 目录、同步缓存、连接设置、启用模型、生成默认值、SecretStore 和 Native 设置 API。它使用 `llm-client` 构造模型客户端，并将其实现为 Agent 的 `ChatProvider`。Agent 不读取 Work 数据库，也不扫描 Work 配置。数据库拆分与接口约定见 [docs/database-split.md](docs/database-split.md)、[docs/embed-sdk-boundary.md](docs/embed-sdk-boundary.md)。
 
-Go Loop / Turn Log 仍是差分 oracle；任何 Loop 行为变更都必须满足 [docs/go-loop-turnlog-recovery-parity.md](docs/go-loop-turnlog-recovery-parity.md) 的零差异门槛。
+Loop、Turn Log、取消与崩溃恢复的设计见 [docs/agent-loop.md](docs/agent-loop.md)。Go 版本已冻结，只维护 Rust 实现。
 
 ## 验证
 

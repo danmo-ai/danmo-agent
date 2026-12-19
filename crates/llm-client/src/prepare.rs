@@ -22,7 +22,7 @@ pub struct PreparedChat {
 
 impl PreparedChat {
     pub fn new(resolved: ResolvedModel, mut request: ChatRequest) -> Result<Self> {
-        // Go parity: models without image-input capability silently strip image
+        // Models without image-input capability silently strip image
         // parts instead of rejecting the chat request.
         if !resolved.metadata.model.modalities.accepts_image() {
             for message in &mut request.messages {
