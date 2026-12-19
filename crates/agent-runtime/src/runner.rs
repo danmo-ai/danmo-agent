@@ -2934,7 +2934,7 @@ mod loop_robustness_tests {
         for index in 0..8 {
             context
                 .messages
-                .push(Message::user(&format!("{index}{}", "x".repeat(4_000))));
+                .push(Message::user(format!("{index}{}", "x".repeat(4_000))));
             context.messages.push(Message::new(
                 Role::Assistant,
                 text_parts(&format!("{index}{}", "y".repeat(4_000))),
