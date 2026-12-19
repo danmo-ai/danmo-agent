@@ -124,15 +124,6 @@ impl EventSink for TraceEventSink {
             "payload":payload,"createdAt":"0001-01-01T00:00:00Z",
         }));
     }
-    fn events_since(&self, session_id: &str) -> Vec<Value> {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|event| event["sessionId"] == session_id)
-            .cloned()
-            .collect()
-    }
 }
 
 #[derive(Default)]
@@ -1482,9 +1473,6 @@ mod tests {
                 return Err(RunError::Tool("ask event store failed".into()));
             }
             Ok(())
-        }
-        fn events_since(&self, session_id: &str) -> Vec<Value> {
-            self.inner.events_since(session_id)
         }
     }
 

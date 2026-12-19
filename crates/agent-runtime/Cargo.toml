@@ -10,7 +10,6 @@ agent-core = { path = "../agent-core" }
 async-trait.workspace = true
 llm-types.workspace = true
 futures.workspace = true
-regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

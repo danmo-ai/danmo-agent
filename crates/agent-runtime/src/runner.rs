@@ -406,11 +406,6 @@ pub trait EventSink: Send + Sync {
         self.publish(session_id, turn_id, typ, payload);
         Ok(())
     }
-    /// Recovery scans persisted stream events for a session. Stores that do not
-    /// retain readable events fall back to turn-log-only recovery.
-    fn events_since(&self, _session_id: &str) -> Vec<Value> {
-        Vec::new()
-    }
     /// Interaction adapters may persist a pending presentation without making
     /// the generic trace stream aware of host-only interaction cards.
     fn interaction_pending(
@@ -420,9 +415,6 @@ pub trait EventSink: Send + Sync {
         _payload: Value,
     ) -> Result<(), RunError> {
         Ok(())
-    }
-    fn resume_user(&self, session_id: &str, turn_id: &str, payload: Value) {
-        self.publish(session_id, turn_id, "user.message", payload);
     }
 }
 /// Model history is write-ahead: a failed append aborts the step before any

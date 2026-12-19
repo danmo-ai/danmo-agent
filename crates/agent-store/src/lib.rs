@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     path::Path,
     sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
@@ -309,18 +308,19 @@ impl SqliteRunStore {
 
     /// Terminates a run that no task is executing: status, result and the
     /// terminal timeline event commit together so waiters always see an end.
-    pub fn cancel_idle_run(
+    /// Writes the terminal result and its timeline event in one transaction,
+    /// unless the run already has a result.
+    pub fn finish_with_event(
         &self,
-        run_id: &str,
         result: &RunResult,
         event: NewJournalEntry,
     ) -> Result<bool, StoreError> {
-        let run = self.get(run_id)?;
+        let run = self.get(&result.run_id)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let changed = tx.execute(
-            "UPDATE runs SET status = 'cancelled', result_json = ?2, updated_at = ?3, lease_until = NULL WHERE id = ?1 AND result_json IS NULL",
-            params![run_id, serde_json::to_string(result)?, now_millis()],
+            "UPDATE runs SET status = ?2, result_json = ?3, updated_at = ?4, lease_until = NULL WHERE id = ?1 AND result_json IS NULL",
+            params![result.run_id, result.status, serde_json::to_string(result)?, now_millis()],
         )?;
         if changed == 0 {
             tx.rollback()?;
@@ -458,41 +458,44 @@ impl SqliteRunStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// What an unfinished run is blocked on, derived from its journal: the
-    /// oldest approval without a decision, else the oldest unanswered ask_user.
-    pub fn waiting_for(&self, run_id: &str) -> Result<Option<RunWaiting>, StoreError> {
+    /// Approval ids asked in this run's journal that never got a decision.
+    pub fn open_approvals(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
         let events = self.journal(run_id, 0)?;
-        let mut closed_approvals = std::collections::BTreeSet::new();
-        let mut closed_calls = std::collections::BTreeSet::new();
-        for event in &events {
-            match event.kind.as_str() {
-                "permission.decided" => {
-                    if let Some(id) = event.payload["approvalId"].as_str() {
-                        closed_approvals.insert(id.to_owned());
-                    }
-                }
-                "tool_result" | "ask_user.expired" => {
-                    for key in ["call_id", "callId"] {
-                        if let Some(id) = event.payload[key].as_str() {
-                            closed_calls.insert(id.to_owned());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let open = |kind: &str, key: &str, closed: &std::collections::BTreeSet<String>| {
-            events
-                .iter()
-                .filter(|event| event.kind == kind)
-                .filter_map(|event| event.payload[key].as_str())
-                .find(|id| !id.is_empty() && !closed.contains(*id))
-                .map(str::to_owned)
-        };
-        if let Some(approval_id) = open("permission.ask", "approvalId", &closed_approvals) {
+        Ok(unanswered(
+            &events,
+            ("permission.ask", "approvalId"),
+            |event| {
+                (event.kind == "permission.decided")
+                    .then(|| event.payload["approvalId"].as_str())
+                    .flatten()
+            },
+        ))
+    }
+
+    /// ask_user call ids that are still waiting for an answer.
+    pub fn open_questions(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        let events = self.journal(run_id, 0)?;
+        Ok(unanswered(
+            &events,
+            ("ask_user.pending", "callId"),
+            |event| match event.kind.as_str() {
+                "tool_result" => event.payload["call_id"].as_str(),
+                "ask_user.expired" => event.payload["callId"].as_str(),
+                _ => None,
+            },
+        ))
+    }
+
+    /// What an unfinished run is blocked on: the oldest undecided approval,
+    /// else the oldest unanswered ask_user.
+    pub fn waiting_for(&self, run_id: &str) -> Result<Option<RunWaiting>, StoreError> {
+        if let Some(approval_id) = self.open_approvals(run_id)?.into_iter().next() {
             return Ok(Some(RunWaiting::Approval { approval_id }));
         }
-        Ok(open("ask_user.pending", "callId", &closed_calls)
+        Ok(self
+            .open_questions(run_id)?
+            .into_iter()
+            .next()
             .map(|call_id| RunWaiting::Input { call_id }))
     }
 
@@ -846,208 +849,33 @@ impl SqliteRunStore {
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
-    fn resolve_recovery_turn_id(&self, turn_id: &str) -> Option<String> {
+    /// Run id for either a run id or an external (product) turn id.
+    pub fn run_id_for_turn(&self, turn_id: &str) -> Result<Option<String>, StoreError> {
         if let Ok(run) = self.get(turn_id) {
-            return Some(run.id);
+            return Ok(Some(run.id));
         }
-        self.list_runs()
-            .ok()?
+        Ok(self
+            .list_runs()?
             .into_iter()
             .find(|run| run.request.external_turn_id == turn_id)
-            .map(|run| run.id)
+            .map(|run| run.id))
     }
 }
-impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
-    fn turns_by_status(&self, status: &str) -> Vec<agent_runtime::recovery::TurnRecord> {
-        self.list_runs()
-            .unwrap_or_else(|error| {
-                tracing::error!(%error, "list runs for recovery");
-                vec![]
-            })
-            .into_iter()
-            .map(|run| {
-                let recovery_status = if run.status == "accepted" {
-                    "running".into()
-                } else {
-                    run.status.clone()
-                };
-                agent_runtime::recovery::TurnRecord {
-                    id: run.id,
-                    session_id: run.request.external_session_id,
-                    agent_id: run.request.agent_id,
-                    goal: run.request.goal,
-                    status: recovery_status,
-                    nested: run.request.agent_mode == "subagent",
-                    created_at: run.created_at,
-                }
-            })
-            .filter(|turn| status.is_empty() || turn.status == status)
-            .collect()
-    }
-    fn update_turn_status(&self, id: &str, status: &str) {
-        if let Err(error) = self.set_status(id, status) {
-            tracing::error!(%error, "update recovered run status");
-        }
-    }
-    /// Approvals are journal facts here: a `permission.ask` whose approvalId
-    /// never got a `permission.decided` was still waiting when the run died.
-    fn pending_approvals(&self) -> Vec<agent_runtime::recovery::ApprovalRecord> {
-        let runs = self.running().unwrap_or_else(|error| {
-            tracing::error!(%error, "load running runs for approval recovery");
-            vec![]
-        });
-        let mut pending = Vec::new();
-        for run in runs {
-            let Ok(events) = self.journal(&run.id, 0) else {
-                continue;
-            };
-            let decided: std::collections::BTreeSet<&str> = events
-                .iter()
-                .filter(|event| event.kind == "permission.decided")
-                .filter_map(|event| event.payload["approvalId"].as_str())
-                .collect();
-            let session_id = if run.request.external_session_id.is_empty() {
-                run.id.clone()
-            } else {
-                run.request.external_session_id.clone()
-            };
-            for event in &events {
-                if event.kind != "permission.ask" {
-                    continue;
-                }
-                let Some(id) = event.payload["approvalId"].as_str() else {
-                    continue;
-                };
-                if id.is_empty() || decided.contains(id) {
-                    continue;
-                }
-                pending.push(agent_runtime::recovery::ApprovalRecord {
-                    id: id.to_owned(),
-                    session_id: session_id.clone(),
-                    turn_id: run.id.clone(),
-                    status: "pending".into(),
-                });
-            }
-        }
-        pending
-    }
-    fn update_approval_status(&self, _id: &str, _status: &str) {}
-    fn turn_log_goal(&self, turn_id: &str) -> Option<String> {
-        let entries = self.model_history(turn_id).ok()?;
-        for entry in entries {
-            if entry.kind != "user" {
-                continue;
-            }
-            let content = entry.data["content"].as_str().unwrap_or_default();
-            if !content.is_empty() {
-                return Some(content.to_string());
-            }
-        }
-        None
-    }
-    fn entries(&self, turn_id: &str) -> Vec<Value> {
-        self.model_history(turn_id)
-            .unwrap_or_else(|error| {
-                tracing::error!(%error, "load run turn log for recovery");
-                vec![]
-            })
-            .into_iter()
-            .map(|entry| serde_json::json!({"type":entry.kind,"data":entry.data}))
-            .collect()
-    }
-    fn settled_tool_results(&self, turn_id: &str) -> Vec<Value> {
-        SqliteRunStore::settled_tool_results(self, turn_id).unwrap_or_else(|error| {
-            tracing::error!(%error, "load settled tool results for recovery");
-            vec![]
-        })
-    }
-    fn append(&self, turn_id: &str, kind: &str, mut data: Value) {
-        if kind == "tool_result" {
-            if !data["presentation"].is_object() {
-                let error = data["output"].as_str().unwrap_or("process restarted");
-                data["presentation"] = serde_json::json!({
-                    "status":"error",
-                    "error":error,
-                });
-            }
-            let call_id = data["call_id"].as_str().unwrap_or_default().to_owned();
-            if let Ok(entries) = self.journal(turn_id, 0) {
-                if let Some(input) = entries.iter().rev().find_map(|entry| {
-                    if entry.kind == "tool.running" && entry.payload["callId"] == call_id {
-                        entry.payload.get("input").cloned()
-                    } else {
-                        None
-                    }
-                }) {
-                    data["presentation"]["input"] = input;
-                }
-            }
-            if data["presentation"].get("input").is_none() {
-                if let Ok(entries) = self.model_history(turn_id) {
-                    if let Some(arguments) = entries.iter().rev().find_map(|entry| {
-                        entry.data["tool_calls"]
-                            .as_array()?
-                            .iter()
-                            .find_map(|call| {
-                                if call["id"] == call_id {
-                                    call.get("arguments").cloned()
-                                } else {
-                                    None
-                                }
-                            })
-                    }) {
-                        data["presentation"]["input"] = arguments;
-                    }
-                }
-            }
-        }
-        if let Err(error) = self.append_visible_model(turn_id, kind, &data) {
-            tracing::error!(%error, "append recovery turn log");
-        }
-    }
-    fn create_turn(&self, turn: agent_runtime::recovery::TurnRecord) {
-        self.update_turn_status(&turn.id, &turn.status);
-    }
-    fn end_turn(&self, id: &str, status: &str) {
-        self.update_turn_status(id, status);
-    }
-    fn sessions(&self) -> Vec<agent_runtime::recovery::SessionRecord> {
-        let runs = self.list_runs().unwrap_or_default();
-        let mut sessions: BTreeMap<String, agent_runtime::recovery::SessionRecord> =
-            BTreeMap::new();
-        for run in runs {
-            let status = if matches!(run.status.as_str(), "accepted" | "running") {
-                "active"
-            } else if matches!(run.status.as_str(), "failed" | "cancelled" | "timeout") {
-                "failed"
-            } else {
-                "completed"
-            };
-            let session = sessions
-                .entry(run.request.external_session_id.clone())
-                .or_insert_with(|| agent_runtime::recovery::SessionRecord {
-                    id: run.request.external_session_id,
-                    content: run.request.goal.clone(),
-                    status: status.into(),
-                });
-            if status == "active" || (status == "failed" && session.status != "active") {
-                session.status = status.into();
-            }
-        }
-        sessions.into_values().collect()
-    }
-    fn session(&self, id: &str) -> Option<agent_runtime::recovery::SessionRecord> {
-        self.sessions().into_iter().find(|session| session.id == id)
-    }
-    fn update_session_status(&self, _id: &str, _status: &str) {
-        // ProductSession belongs to danmo-work; agent only synthesizes the
-        // recovery view and never persists product session state.
-    }
-    fn resolve_turn_id(&self, turn_id: &str) -> String {
-        self.resolve_recovery_turn_id(turn_id)
-            .unwrap_or_else(|| turn_id.to_string())
-    }
+fn unanswered<'a>(
+    events: &'a [JournalEntry],
+    (ask_kind, ask_key): (&str, &str),
+    answer: impl Fn(&'a JournalEntry) -> Option<&'a str>,
+) -> Vec<String> {
+    let answered: std::collections::BTreeSet<&str> = events.iter().filter_map(answer).collect();
+    events
+        .iter()
+        .filter(|event| event.kind == ask_kind)
+        .filter_map(|event| event.payload[ask_key].as_str())
+        .filter(|id| !id.is_empty() && !answered.contains(id))
+        .map(str::to_owned)
+        .collect()
 }
+
 fn insert_journal_tx(
     tx: &rusqlite::Transaction<'_>,
     run: &RunRecord,
@@ -1231,40 +1059,31 @@ mod tests {
     }
 
     #[test]
-    fn journal_tells_what_a_run_waits_on_and_which_approvals_are_orphaned() {
-        use agent_runtime::recovery::RecoveryStore;
+    fn journal_tells_which_approvals_and_questions_are_still_open() {
         let store = SqliteRunStore::in_memory().unwrap();
         store.create_run(&run("cmd-wait")).unwrap();
-        store.set_status("run-1", "running").unwrap();
         assert_eq!(store.waiting_for("run-1").unwrap(), None);
-        store
-            .append_ui_event("run-1", "permission.ask", &json!({"approvalId":"a1"}))
-            .unwrap();
-        store
-            .append_ui_event("run-1", "permission.ask", &json!({"approvalId":"a2"}))
-            .unwrap();
-        store
-            .append_ui_event("run-1", "permission.decided", &json!({"approvalId":"a1"}))
-            .unwrap();
+        for (kind, payload) in [
+            ("permission.ask", json!({"approvalId":"a1"})),
+            ("permission.ask", json!({"approvalId":"a2"})),
+            ("permission.decided", json!({"approvalId":"a1"})),
+            ("ask_user.pending", json!({"callId":"ask-1"})),
+            ("ask_user.pending", json!({"callId":"ask-2"})),
+            ("ask_user.expired", json!({"callId":"ask-2"})),
+        ] {
+            store.append_ui_event("run-1", kind, &payload).unwrap();
+        }
+        assert_eq!(store.open_approvals("run-1").unwrap(), vec!["a2"]);
+        assert_eq!(store.open_questions("run-1").unwrap(), vec!["ask-1"]);
         assert_eq!(
             store.waiting_for("run-1").unwrap(),
             Some(RunWaiting::Approval {
                 approval_id: "a2".into()
             })
         );
-        let orphaned = store.pending_approvals();
-        assert_eq!(orphaned.len(), 1);
-        assert_eq!(
-            (orphaned[0].id.as_str(), orphaned[0].turn_id.as_str()),
-            ("a2", "run-1")
-        );
         store
             .append_ui_event("run-1", "permission.decided", &json!({"approvalId":"a2"}))
             .unwrap();
-        store
-            .append_ui_event("run-1", "ask_user.pending", &json!({"callId":"ask-1"}))
-            .unwrap();
-        assert!(store.pending_approvals().is_empty());
         assert_eq!(
             store.waiting_for("run-1").unwrap(),
             Some(RunWaiting::Input {
@@ -1438,18 +1257,16 @@ mod tests {
     }
 
     #[test]
-    fn recovery_resolves_product_child_turn_id_to_run_id() {
-        use agent_runtime::recovery::RecoveryStore;
+    fn product_turn_ids_resolve_to_run_ids() {
         let store = SqliteRunStore::in_memory().unwrap();
         let mut child = run("child-command");
         child.id = "run-child-1".into();
-        child.request.external_session_id = "session-1".into();
         child.request.external_turn_id = "turn-child-1".into();
-        child.request.agent_mode = "subagent".into();
         store.create_run(&child).unwrap();
-        assert_eq!(store.resolve_turn_id("turn-child-1"), "run-child-1");
-        assert_eq!(store.resolve_turn_id("run-child-1"), "run-child-1");
-        assert_eq!(store.resolve_turn_id("missing"), "missing");
+        let resolve = |id| store.run_id_for_turn(id).unwrap();
+        assert_eq!(resolve("turn-child-1").as_deref(), Some("run-child-1"));
+        assert_eq!(resolve("run-child-1").as_deref(), Some("run-child-1"));
+        assert_eq!(resolve("missing"), None);
     }
     #[test]
     fn persists_idempotent_run_events_results_and_outbox() {

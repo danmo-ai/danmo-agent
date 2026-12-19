@@ -2,6 +2,7 @@ mod attachments;
 mod compaction;
 mod context;
 mod history;
+mod recovery;
 mod skills;
 mod timeline;
 pub use attachments::*;
@@ -20,7 +21,6 @@ use agent_core::{
     RunResolveContext, RunResult, SkillSnapshot, SubmitRun, ToolContext, WorkspaceResolver,
 };
 use agent_runtime::{
-    recovery::{resume_turn_with_spec, RecoveryManager, ResumeHandler, ResumeSpec},
     ChatProvider, EventSink, RunConfig, RunError, ToolHandler, ToolRegistry, TurnContext, TurnLog,
     TurnRunner,
 };
@@ -351,6 +351,7 @@ impl EmbeddedAgent {
                     generation,
                     execution,
                     cancellation,
+                    false,
                 )
                 .await;
         });
@@ -631,8 +632,7 @@ impl EmbeddedAgent {
                 // the eager status keeps a late completion from resurrecting it.
                 self.inner.store.set_status(&run.id, "cancelled")?;
             } else {
-                self.inner.store.cancel_idle_run(
-                    &run.id,
+                self.inner.store.finish_with_event(
                     &RunResult {
                         run_id: run.id.clone(),
                         status: "cancelled".into(),
@@ -672,12 +672,21 @@ impl EmbeddedAgent {
         if record.result.is_some() && !matches!(record.status.as_str(), "cancelled" | "failed") {
             return Ok(accepted(record));
         }
-        if self.inner.store.model_history(run_id)?.is_empty() {
+        let history = self.inner.store.model_history(run_id)?;
+        if history.is_empty() {
             return Err(AgentError::InvalidRun(
                 "cannot resume a run without persisted turn log entries".into(),
             ));
         }
+        if !history.iter().any(|entry| entry.kind == "user") {
+            self.inner.store.append_model(
+                run_id,
+                "user",
+                &serde_json::json!({"content": record.request.goal}),
+            )?;
+        }
         let reservation = self.reserve_session(&record.request)?;
+        recovery::repair_interrupted_run(&self.inner.store, run_id)?;
         let mut execution = self.execution_for(&record.request).await?;
         execution.reservation = reservation;
         let preparation = self
@@ -702,123 +711,75 @@ impl EmbeddedAgent {
         let task_record = record.clone();
         self.spawn_supervised(run_id.to_string(), async move {
             agent
-                .execute_resume(
+                .execute(
                     task_record,
                     preparation.provider,
                     preparation.profile,
                     generation,
                     execution,
                     cancellation,
+                    true,
                 )
                 .await;
         });
         Ok(accepted(record))
     }
 
-    /// Takes over runs whose executor is gone. Runs this instance is driving,
-    /// and runs another process still holds a live lease on, are left alone.
+    /// Takes over runs whose executor is gone: runs this instance is not
+    /// driving and no other process holds a live lease on. Each one is
+    /// repaired, then the newest parent run per session is resumed and the
+    /// rest are failed.
     pub async fn recover_running(&self) -> Result<usize, AgentError> {
+        let store = &self.inner.store;
         let now = now_millis();
-        let mut owned_elsewhere = BTreeSet::new();
-        let mut candidates = Vec::new();
-        for run in self.inner.store.running()? {
-            let lease = self.inner.store.lease(&run.id)?;
-            let live_elsewhere = lease.is_live(now) && lease.owner_id != self.inner.owner_id;
-            if self.inner.active.contains_key(&run.id) || live_elsewhere {
-                owned_elsewhere.insert(run.id.clone());
-            } else {
-                candidates.push(run);
+        let max_attempts = self.run_config().max_run_attempts;
+        let mut orphans = Vec::new();
+        for run in store.running()? {
+            let lease = store.lease(&run.id)?;
+            let owned_elsewhere = lease.is_live(now) && lease.owner_id != self.inner.owner_id;
+            if !self.inner.active.contains_key(&run.id) && !owned_elsewhere {
+                orphans.push((run, lease.attempt));
             }
         }
-        let errors = Arc::new(Mutex::new(vec![]));
-        let stream = Arc::new(StoreEventSink {
-            store: self.inner.store.clone(),
-            notifications: self.inner.notifications.clone(),
-            errors: errors.clone(),
+        // Children first so their parents see finished delegations.
+        orphans.sort_by(|(a, _), (b, _)| {
+            is_subagent(b)
+                .cmp(&is_subagent(a))
+                .then(b.created_at.cmp(&a.created_at))
+                .then(b.id.cmp(&a.id))
         });
-        let manager = RecoveryManager {
-            store: Arc::new(LeaseAwareRecoveryStore {
-                inner: self.inner.store.clone(),
-                owned_elsewhere,
-            }),
-            stream,
-            resume: Some(Arc::new(EmbeddedResumeHandler {
-                agent: self.clone(),
-            })),
-        };
-        manager
-            .recover_running()
-            .await
-            .map_err(|error| AgentError::Provider(error.to_string()))?;
-        for candidate in &candidates {
-            let record = self.inner.store.get(&candidate.id)?;
-            if record.result.is_none() && record.status == "failed" {
-                self.inner.store.finish(&RunResult {
-                    run_id: record.id.clone(),
-                    status: "failed".into(),
-                    summary: "expired (process restarted)".into(),
-                    confidence: 0.0,
-                    steps_used: 0,
-                    max_prompt_tokens: 0,
-                })?;
+        let mut resumed_sessions = BTreeSet::new();
+        for (run, attempts) in &orphans {
+            recovery::repair_interrupted_run(store, &run.id)?;
+            if is_subagent(run) {
+                self.fail_run(&run.id, recovery::RESTART_REASON)?;
+                if let Some(parent) = recovery::parent_run_id(store, run)? {
+                    recovery::settle_finished_delegations(store, &parent)?;
+                }
+                continue;
+            }
+            recovery::settle_finished_delegations(store, &run.id)?;
+            // Only the newest run of a session resumes; older ones would race it.
+            let failure = if store.model_history(&run.id)?.is_empty()
+                || !resumed_sessions.insert(run.request.external_session_id.clone())
+            {
+                Some(recovery::RESTART_REASON.to_string())
+            } else if max_attempts > 0 && *attempts >= max_attempts {
+                Some(format!(
+                    "abandoned after {attempts} attempts (process restarted each time)"
+                ))
+            } else {
+                self.resume(&run.id)
+                    .await
+                    .err()
+                    .map(|error| error.to_string())
+            };
+            if let Some(reason) = failure {
+                self.fail_run(&run.id, &reason)?;
             }
         }
-        for candidate in &candidates {
-            let record = self.inner.store.get(&candidate.id)?;
-            self.complete_abandoned_delegation(&record)?;
-        }
-        let persistence_errors = errors.lock().expect("run persistence errors").clone();
-        if !persistence_errors.is_empty() {
-            return Err(AgentError::Provider(format!(
-                "event persistence failed: {}",
-                persistence_errors.join("; ")
-            )));
-        }
         notify(&self.inner.notifications);
-        Ok(candidates.len())
-    }
-
-    fn complete_abandoned_delegation(&self, record: &RunRecord) -> Result<(), AgentError> {
-        if record.request.agent_mode != "subagent" {
-            return Ok(());
-        }
-        let Some(parent_frame) = record.request.turn_path.iter().rev().nth(1) else {
-            return Ok(());
-        };
-        let Some(parent) = self.inner.store.list_runs()?.into_iter().find(|run| {
-            run.request.external_session_id == record.request.external_session_id
-                && run.request.external_turn_id == parent_frame.turn_id
-        }) else {
-            return Ok(());
-        };
-        let events = self.inner.store.journal(&parent.id, 0)?;
-        let Some(started) = events.iter().find(|event| {
-            event.kind == "delegate.started"
-                && event.payload["childTurnId"] == record.request.external_turn_id
-        }) else {
-            return Ok(());
-        };
-        let call_id = started.payload["callId"].as_str().unwrap_or_default();
-        if events.iter().any(|event| {
-            event.kind == "delegate.completed"
-                && event.payload["callId"] == call_id
-                && event.payload["childTurnId"] == record.request.external_turn_id
-        }) {
-            return Ok(());
-        }
-        self.inner.store.append_ui_event(
-            &parent.id,
-            "delegate.completed",
-            &serde_json::json!({
-                "agentId":record.request.agent_id,
-                "status":"failed",
-                "summary":"expired (process restarted)",
-                "childTurnId":record.request.external_turn_id,
-                "callId":call_id,
-            }),
-        )?;
-        notify(&self.inner.notifications);
-        Ok(())
+        Ok(orphans.len())
     }
 
     async fn execution_for(&self, request: &SubmitRun) -> Result<ExecutionPreparation, AgentError> {
@@ -892,6 +853,7 @@ impl EmbeddedAgent {
         Ok(registry)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         self,
         record: RunRecord,
@@ -900,6 +862,7 @@ impl EmbeddedAgent {
         generation: llm_types::GenerationOptions,
         mut execution: ExecutionPreparation,
         cancellation: CancellationToken,
+        resumed: bool,
     ) {
         let _reservation = execution.reservation.take();
         execution.tool_context.model_profile = profile.clone();
@@ -913,6 +876,18 @@ impl EmbeddedAgent {
             notifications: self.inner.notifications.clone(),
             errors: errors.clone(),
         });
+        if resumed {
+            stream.publish(
+                &record.request.external_session_id,
+                &run_id,
+                "turn.started",
+                serde_json::json!({
+                    "turnId": record.request.external_turn_id,
+                    "agentId": record.request.agent_id,
+                    "goal": record.request.goal,
+                }),
+            );
+        }
         let log = Arc::new(StoreTurnLog {
             store: self.inner.store.clone(),
             run_id: run_id.clone(),
@@ -921,7 +896,7 @@ impl EmbeddedAgent {
         let runner = TurnRunner {
             provider,
             stream: stream.clone(),
-            log: log.clone(),
+            log,
             registry: execution.registry,
             approval: self
                 .inner
@@ -966,20 +941,12 @@ impl EmbeddedAgent {
             llm_types::Role::System,
             vec![llm_types::ContentPart::text(system)],
         )];
-        let (history, history_includes_current) =
-            match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
-                Ok(history) => history,
-                Err(error) => {
-                    self.finish_execution(run_id, Err(RunError::Tool(error.to_string())), errors);
-                    return;
-                }
-            };
-        messages.extend(history);
-        if !history_includes_current {
-            messages.push(agent_runtime::user_message_with_attachments(
-                &record.request.goal,
-                &record.request.attachments,
-            ));
+        match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
+            Ok(history) => messages.extend(history),
+            Err(error) => {
+                self.finish_execution(run_id, Err(RunError::Tool(error.to_string())), errors);
+                return;
+            }
         }
         let context = TurnContext {
             session_id: record.request.external_session_id.clone(),
@@ -988,7 +955,7 @@ impl EmbeddedAgent {
             model: record.request.model.model_ref(),
             profile,
             generation,
-            max_steps: record.request.max_steps,
+            max_steps: self.remaining_step_budget(&record),
             messages,
             tools: vec![],
             turn_context: record.request.context.clone(),
@@ -1007,7 +974,7 @@ impl EmbeddedAgent {
         let outcome = runner.run(context, self.run_config(), cancellation).await;
         match &outcome {
             Ok(report) => {
-                if record.request.agent_mode != "subagent" {
+                if !is_subagent(&record) {
                     stream.publish(
                         &record.request.external_session_id,
                         &run_id,
@@ -1042,114 +1009,6 @@ impl EmbeddedAgent {
                 }
             }
         }
-        self.finish_execution(run_id, outcome, errors);
-    }
-
-    async fn execute_resume(
-        self,
-        record: RunRecord,
-        provider: Arc<dyn ChatProvider>,
-        profile: llm_types::ModelProfile,
-        generation: llm_types::GenerationOptions,
-        mut execution: ExecutionPreparation,
-        cancellation: CancellationToken,
-    ) {
-        let _reservation = execution.reservation.take();
-        execution.tool_context.model_profile = profile.clone();
-        let run_id = record.id.clone();
-        let errors = Arc::new(Mutex::new(vec![]));
-        let stream = Arc::new(StoreEventSink {
-            store: self.inner.store.clone(),
-            notifications: self.inner.notifications.clone(),
-            errors: errors.clone(),
-        });
-        let log = Arc::new(StoreTurnLog {
-            store: self.inner.store.clone(),
-            run_id: run_id.clone(),
-            notifications: self.inner.notifications.clone(),
-        });
-        let tools = execution.registry.schemas();
-        let runner = TurnRunner {
-            provider,
-            stream: stream.clone(),
-            log,
-            registry: execution.registry,
-            approval: self
-                .inner
-                .approval
-                .read()
-                .expect("approval factory lock")
-                .as_ref()
-                .map(|factory| factory.for_run(&resolve_context(&record.request), &record.id)),
-            observer: self
-                .inner
-                .tool_observer
-                .read()
-                .expect("tool observer lock")
-                .clone(),
-        };
-        let steers = self
-            .inner
-            .steers
-            .read()
-            .expect("steer factory lock")
-            .as_ref()
-            .map(|factory| factory.for_run(&resolve_context(&record.request)));
-        let checkpoint = self
-            .inner
-            .store
-            .checkpoint(&record.request.external_session_id)
-            .unwrap_or(None);
-        let (checkpoint_text, active_todos, file_changes) = match &checkpoint {
-            Some(checkpoint) => (
-                checkpoint.summary.clone(),
-                format_active_todos(&checkpoint.todos),
-                format_file_changes(&checkpoint.file_changes),
-            ),
-            None => (
-                record.request.checkpoint.clone(),
-                format_active_todos(&record.request.checkpoint_todos),
-                format_file_changes(&record.request.checkpoint_file_changes),
-            ),
-        };
-        let (history, history_includes_current) =
-            match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
-                Ok(history) => history,
-                Err(error) => {
-                    self.finish_execution(run_id, Err(RunError::Tool(error.to_string())), errors);
-                    return;
-                }
-            };
-        let outcome = resume_turn_with_spec(
-            self.inner.store.clone(),
-            stream,
-            &runner,
-            &record.request.external_session_id,
-            &run_id,
-            ResumeSpec {
-                model: record.request.model.model_ref(),
-                profile,
-                generation,
-                max_steps: self.remaining_step_budget(&record),
-                tools,
-                turn_context: record.request.context,
-                history,
-                history_includes_current,
-                attachments: record.request.attachments.clone(),
-                persona: record.request.system_prompt,
-                checkpoint: checkpoint_text,
-                active_todos,
-                file_changes,
-                active_skills: execution.snapshot.skills,
-                skill_tools_active: execution.skill_tools_active,
-                plan_mode: record.request.plan_mode,
-                steers,
-                tool_context: execution.tool_context,
-            },
-            self.run_config(),
-            cancellation,
-        )
-        .await;
         self.finish_execution(run_id, outcome, errors);
     }
 
@@ -1209,7 +1068,9 @@ impl EmbeddedAgent {
                 "agent loop task was aborted".to_string()
             };
             tracing::error!(%run_id, %message, "run task ended abnormally");
-            supervisor.fail_abandoned_run(run_id, message);
+            if let Err(error) = supervisor.fail_run(&run_id, &message) {
+                tracing::error!(%error, %run_id, "failed to record abandoned run");
+            }
         });
     }
 
@@ -1239,34 +1100,32 @@ impl EmbeddedAgent {
         }
     }
 
-    fn fail_abandoned_run(&self, run_id: String, message: String) {
-        let already_failed = self
-            .inner
-            .store
-            .journal(&run_id, 0)
-            .unwrap_or_default()
-            .iter()
-            .any(|event| event.kind == "turn.failed");
-        if !already_failed {
-            if let Ok(record) = self.inner.store.get(&run_id) {
-                if let Err(error) = self.inner.store.append_ui_event(
-                    &run_id,
-                    "turn.failed",
-                    &serde_json::json!({
-                        "turnId": record.request.external_turn_id,
-                        "status": "failed",
-                        "summary": message,
-                    }),
-                ) {
-                    tracing::error!(%error, %run_id, "failed to record abandoned run");
-                }
-            }
-        }
-        self.finish_execution(
-            run_id,
-            Err(RunError::Tool(message)),
-            Arc::new(Mutex::new(vec![])),
-        );
+    /// Ends a run that no loop will finish, with its timeline event, in one
+    /// transaction, and releases its slots.
+    fn fail_run(&self, run_id: &str, summary: &str) -> Result<(), AgentError> {
+        let record = self.get(run_id)?;
+        self.inner.store.finish_with_event(
+            &RunResult {
+                run_id: run_id.to_string(),
+                status: "failed".into(),
+                summary: summary.to_string(),
+                confidence: 0.0,
+                steps_used: 0,
+                max_prompt_tokens: 0,
+            },
+            NewJournalEntry::timeline(
+                "turn.failed",
+                serde_json::json!({
+                    "turnId": record.request.external_turn_id,
+                    "status": "failed",
+                    "summary": summary,
+                }),
+            ),
+        )?;
+        self.inner.active.remove(run_id);
+        self.inner.executing.remove(run_id);
+        notify(&self.inner.notifications);
+        Ok(())
     }
 
     fn finish_execution(
@@ -1330,7 +1189,7 @@ fn retained_resume_history(
     store: &SqliteRunStore,
     record: &RunRecord,
     checkpoint: Option<&AgentCheckpoint>,
-) -> Result<(Vec<llm_types::Message>, bool), AgentError> {
+) -> Result<Vec<llm_types::Message>, AgentError> {
     let runs = store.session_runs(&record.request.external_session_id)?;
     let retain_from = checkpoint
         .map(|value| value.retain_from_turn_id.as_str())
@@ -1357,7 +1216,7 @@ fn retained_resume_history(
         }
         messages.extend(keep_complete_turn_pairs(retained));
     }
-    Ok((history_to_messages(&messages), true))
+    Ok(history_to_messages(&messages))
 }
 
 fn recall_from_entries(
@@ -1405,6 +1264,10 @@ fn resolve_context(request: &SubmitRun) -> RunResolveContext {
         turn_path: request.turn_path.clone(),
         skill_grants: request.skill_grants.clone(),
     }
+}
+
+fn is_subagent(record: &RunRecord) -> bool {
+    record.request.agent_mode == "subagent"
 }
 
 fn validate_run(request: &SubmitRun) -> Result<(), AgentError> {
@@ -1525,16 +1388,6 @@ impl EventSink for StoreEventSink {
             }
         }
     }
-    fn resume_user(&self, _session_id: &str, turn_id: &str, payload: Value) {
-        match self.store.append_ui_event(turn_id, "user", &payload) {
-            Ok(_) => notify(&self.notifications),
-            Err(error) => self
-                .errors
-                .lock()
-                .expect("run persistence errors")
-                .push(error.to_string()),
-        }
-    }
     fn interaction_pending(
         &self,
         _session_id: &str,
@@ -1558,127 +1411,7 @@ impl EventSink for StoreEventSink {
             }
         }
     }
-    fn events_since(&self, session_id: &str) -> Vec<Value> {
-        let Ok(runs) = self.store.session_runs(session_id) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for run in runs {
-            let Ok(events) = self.store.journal(&run.id, 0) else {
-                continue;
-            };
-            for event in events {
-                out.push(serde_json::json!({
-                    "runId":run.id,
-                    "sessionId":session_id,
-                    "turnId":run.id,
-                    "seq":event.run_seq,
-                    "type":event.kind,
-                    "payload":event.payload,
-                }));
-            }
-        }
-        out
-    }
 }
-struct EmbeddedResumeHandler {
-    agent: EmbeddedAgent,
-}
-#[async_trait]
-impl ResumeHandler for EmbeddedResumeHandler {
-    async fn resume(&self, _session_id: &str, turn_id: &str) -> Result<(), RunError> {
-        let max_attempts = self.agent.run_config().max_run_attempts;
-        let lease = self
-            .agent
-            .inner
-            .store
-            .lease(turn_id)
-            .map_err(|error| RunError::Tool(error.to_string()))?;
-        if max_attempts > 0 && lease.attempt >= max_attempts {
-            let summary = format!(
-                "abandoned after {} attempts (process restarted each time)",
-                lease.attempt
-            );
-            self.agent
-                .fail_abandoned_run(turn_id.to_string(), summary.clone());
-            return Err(RunError::Tool(summary));
-        }
-        self.agent
-            .resume(turn_id)
-            .await
-            .map(|_| ())
-            .map_err(|error| RunError::Tool(error.to_string()))
-    }
-}
-
-/// Startup recovery view that hides runs some live executor still owns, so
-/// their tool pairs are not closed and they are not resumed a second time.
-struct LeaseAwareRecoveryStore {
-    inner: Arc<SqliteRunStore>,
-    owned_elsewhere: BTreeSet<String>,
-}
-impl agent_runtime::recovery::RecoveryStore for LeaseAwareRecoveryStore {
-    fn turns_by_status(&self, status: &str) -> Vec<agent_runtime::recovery::TurnRecord> {
-        let turns = self.inner.turns_by_status(status);
-        if status == "running" {
-            return turns
-                .into_iter()
-                .filter(|turn| !self.owned_elsewhere.contains(&turn.id))
-                .collect();
-        }
-        turns
-    }
-    fn update_turn_status(&self, id: &str, status: &str) {
-        if !self.owned_elsewhere.contains(id) {
-            self.inner.update_turn_status(id, status);
-        }
-    }
-    fn pending_approvals(&self) -> Vec<agent_runtime::recovery::ApprovalRecord> {
-        self.inner
-            .pending_approvals()
-            .into_iter()
-            .filter(|approval| !self.owned_elsewhere.contains(&approval.turn_id))
-            .collect()
-    }
-    fn update_approval_status(&self, id: &str, status: &str) {
-        self.inner.update_approval_status(id, status);
-    }
-    fn turn_log_goal(&self, turn_id: &str) -> Option<String> {
-        self.inner.turn_log_goal(turn_id)
-    }
-    fn entries(&self, turn_id: &str) -> Vec<Value> {
-        self.inner.entries(turn_id)
-    }
-    fn settled_tool_results(&self, turn_id: &str) -> Vec<Value> {
-        agent_runtime::recovery::RecoveryStore::settled_tool_results(self.inner.as_ref(), turn_id)
-    }
-    fn append(&self, turn_id: &str, typ: &str, data: Value) {
-        agent_runtime::recovery::RecoveryStore::append(self.inner.as_ref(), turn_id, typ, data);
-    }
-    fn create_turn(&self, turn: agent_runtime::recovery::TurnRecord) {
-        if !self.owned_elsewhere.contains(&turn.id) {
-            self.inner.create_turn(turn);
-        }
-    }
-    fn end_turn(&self, id: &str, status: &str) {
-        if !self.owned_elsewhere.contains(id) {
-            self.inner.end_turn(id, status);
-        }
-    }
-    fn sessions(&self) -> Vec<agent_runtime::recovery::SessionRecord> {
-        self.inner.sessions()
-    }
-    fn session(&self, id: &str) -> Option<agent_runtime::recovery::SessionRecord> {
-        self.inner.session(id)
-    }
-    fn update_session_status(&self, id: &str, status: &str) {
-        self.inner.update_session_status(id, status);
-    }
-    fn resolve_turn_id(&self, turn_id: &str) -> String {
-        self.inner.resolve_turn_id(turn_id)
-    }
-}
-
 struct StoreTurnLog {
     store: Arc<SqliteRunStore>,
     run_id: String,
@@ -2048,8 +1781,6 @@ mod tests {
             1
         );
         assert_eq!(messages.last().unwrap()["Content"], "hi");
-        // Go ResumeTurn appends a crash-recovered goal without replaying stale
-        // v1 attachment blobs from the request.
         assert!(messages.last().unwrap()["Parts"].is_null());
     }
     #[tokio::test]
@@ -3325,7 +3056,7 @@ mod tests {
             .append_visible_model("run-2", "user", &json!({"content":retry}))
             .unwrap();
         let record = store.get("run-2").unwrap();
-        let (messages, _) = retained_resume_history(&store, &record, None).unwrap();
+        let messages = retained_resume_history(&store, &record, None).unwrap();
         let texts: Vec<String> = messages
             .iter()
             .map(|message| message.text_content())
