@@ -22,6 +22,9 @@ pub struct TurnRecord {
     pub status: String,
     #[serde(default)]
     pub nested: bool,
+    /// Creation time in milliseconds; 0 when the store does not track it.
+    #[serde(default)]
+    pub created_at: u64,
 }
 #[derive(Debug, Clone)]
 pub struct SessionRecord {
@@ -191,11 +194,17 @@ pub struct RecoveryManager {
 impl RecoveryManager {
     pub async fn recover_running(&self) -> Result<(), RunError> {
         let mut running = self.store.turns_by_status("running");
-        // Go's product turn IDs are chronological, so nested child turns sort
-        // before their parent. Agent run IDs are random UUIDs, so explicitly
-        // process nested children first to keep child tool closure/turn.failed
-        // ordered before the parent delegate settlement.
-        running.sort_by(|a, b| b.nested.cmp(&a.nested).then_with(|| b.id.cmp(&a.id)));
+        // Nested children go first so child tool closure/turn.failed lands
+        // before the parent delegate settlement. Within each group the newest
+        // turn wins the single resume slot per session; Go's product IDs are
+        // chronological, but agent run IDs are random UUIDs, so order by
+        // creation time and only fall back to the id.
+        running.sort_by(|a, b| {
+            b.nested
+                .cmp(&a.nested)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
         let mut running_by_session: BTreeMap<String, Vec<TurnRecord>> = BTreeMap::new();
         for turn in &running {
             running_by_session
@@ -378,6 +387,12 @@ fn scan_turn_stream_state(
                     state
                         .inputs
                         .insert(call_id.to_string(), payload["input"].clone());
+                }
+            }
+            "tool_result" => {
+                if let Some(call_id) = payload["call_id"].as_str().filter(|id| !id.is_empty()) {
+                    state.terminal.insert(call_id.to_string());
+                    state.open_from_stream.remove(call_id);
                 }
             }
             "tool.completed" | "tool.error" => {
@@ -1005,6 +1020,68 @@ mod tests {
     };
     use agent_core::{diff, RunTrace};
 
+    struct RecordingResume(Mutex<Vec<String>>);
+    #[async_trait]
+    impl ResumeHandler for RecordingResume {
+        async fn resume(&self, _session_id: &str, turn_id: &str) -> Result<(), RunError> {
+            self.0.lock().unwrap().push(turn_id.to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_newest_parent_turn_wins_the_resume_slot_regardless_of_id_order() {
+        let store = Arc::new(MemoryRecoveryStore::default());
+        for (id, created_at) in [("turn-a-newer", 200), ("turn-z-older", 100)] {
+            store.add_turn(TurnRecord {
+                id: id.into(),
+                session_id: "session-1".into(),
+                agent_id: "agent-1".into(),
+                goal: "goal".into(),
+                status: "running".into(),
+                nested: false,
+                created_at,
+            });
+            store.set_entries(id, vec![json!({"type":"user","data":{"content":"goal"}})]);
+        }
+        let resume = Arc::new(RecordingResume(Mutex::new(vec![])));
+        RecoveryManager {
+            store: store.clone(),
+            stream: Arc::new(TraceEventSink::default()),
+            resume: Some(resume.clone()),
+        }
+        .recover_running()
+        .await
+        .unwrap();
+        assert_eq!(*resume.0.lock().unwrap(), vec!["turn-a-newer".to_string()]);
+        let older = store
+            .turns_by_status("")
+            .into_iter()
+            .find(|turn| turn.id == "turn-z-older")
+            .unwrap();
+        assert_eq!(older.status, "failed");
+    }
+
+    #[test]
+    fn a_committed_tool_result_in_the_journal_is_terminal_even_without_tool_completed() {
+        let stream = TraceEventSink::default();
+        stream.publish(
+            "session-1",
+            "turn-1",
+            "tool.running",
+            json!({"callId":"call-1","name":"write"}),
+        );
+        stream.publish(
+            "session-1",
+            "turn-1",
+            "tool_result",
+            json!({"call_id":"call-1","output":"ok"}),
+        );
+        let state = scan_turn_stream_state(&stream, "session-1", "turn-1");
+        assert!(state.terminal.contains("call-1"));
+        assert!(state.open_from_stream.is_empty());
+    }
+
     #[tokio::test]
     async fn recovery_matches_go_fixture() {
         let store = Arc::new(MemoryRecoveryStore::default());
@@ -1020,6 +1097,7 @@ mod tests {
             goal: "nested".into(),
             status: "running".into(),
             nested: true,
+            created_at: 0,
         });
         store.add_turn(TurnRecord {
             id: "turn-empty".into(),
@@ -1028,6 +1106,7 @@ mod tests {
             goal: "empty".into(),
             status: "running".into(),
             nested: false,
+            created_at: 0,
         });
         store.set_entries("turn-nested", vec![json!({"type":"assistant","data":{"tool_calls":[{"id":"call-1","name":"write","arguments":{}}]}})]);
         store.add_approval(ApprovalRecord {
@@ -1150,6 +1229,7 @@ mod tests {
             goal: "goal".into(),
             status: "running".into(),
             nested: false,
+            created_at: 0,
         });
         store.set_entries(
             "turn-1",
@@ -1193,6 +1273,7 @@ mod tests {
             goal: "hi".into(),
             status: "running".into(),
             nested: false,
+            created_at: 0,
         });
         store.set_entries("turn-1", vec![
             json!({"type":"user","data":{"content":"hi"}}),
@@ -1276,6 +1357,7 @@ mod tests {
             goal: "child".into(),
             status: "failed".into(),
             nested: true,
+            created_at: 0,
         });
         store.set_entries(
             "child-turn",

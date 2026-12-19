@@ -878,6 +878,7 @@ impl agent_runtime::recovery::RecoveryStore for SqliteRunStore {
                     goal: run.request.goal,
                     status: recovery_status,
                     nested: run.request.agent_mode == "subagent",
+                    created_at: run.created_at,
                 }
             })
             .filter(|turn| status.is_empty() || turn.status == status)
