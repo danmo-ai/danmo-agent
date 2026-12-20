@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use llm_types::{ContentPart, Message, Role, ToolCall};
+use model_types::{ContentPart, Message, Role, ToolCall};
 use serde_json::{json, Value};
 
 /// Reconstructable turn-log entries after trimming trailing unfinished tool
@@ -286,7 +286,7 @@ pub fn entries_to_messages(entries: &[Value]) -> Vec<Message> {
                 }
                 let mut message = Message::new(Role::Assistant, parts);
                 message.tool_calls = tool_calls_from_data(data);
-                message.reasoning = Some(llm_types::ReasoningReplay {
+                message.reasoning = Some(model_types::ReasoningReplay {
                     text: data
                         .and_then(|data| data.get("reasoning_content"))
                         .and_then(Value::as_str)

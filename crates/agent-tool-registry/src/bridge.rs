@@ -5,7 +5,7 @@ use std::{
 
 use agent_runtime::{RunError, ToolHandler, ToolResult};
 use async_trait::async_trait;
-use llm_types::Tool;
+use model_types::Tool;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;

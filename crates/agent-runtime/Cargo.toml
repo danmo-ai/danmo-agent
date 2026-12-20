@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 agent-core = { path = "../agent-core" }
 async-trait.workspace = true
-llm-types.workspace = true
+model-types.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -5,7 +5,7 @@ use std::{
 
 use agent_core::{RunTrace, TraceExchange};
 use async_trait::async_trait;
-use llm_types::{
+use model_types::{
     usage::Usage, ChatRequest, ChatResponse, Message, Role, Tool, ToolCall, ToolChoice,
 };
 use serde_json::{json, Value};
@@ -363,11 +363,11 @@ fn fixture_image_parts(message: &Message) -> Value {
         .content
         .iter()
         .filter_map(|part| match part {
-            llm_types::ContentPart::Image { image } => match image {
-                llm_types::ImageSource::Base64 { media_type, data } => Some(json!({
+            model_types::ContentPart::Image { image } => match image {
+                model_types::ImageSource::Base64 { media_type, data } => Some(json!({
                     "type":"image","mimeType":media_type,"data":data,
                 })),
-                llm_types::ImageSource::Url { url } => Some(json!({
+                model_types::ImageSource::Url { url } => Some(json!({
                     "type":"image","url":url,
                 })),
             },

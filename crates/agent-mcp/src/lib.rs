@@ -7,7 +7,7 @@ use agent_core::ToolContext;
 use agent_runtime::{RunError, ToolHandler, ToolResult};
 use agent_tool_registry::{ToolCatalog, ToolCatalogError, ToolDescriptor};
 use async_trait::async_trait;
-use llm_types::Tool;
+use model_types::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;

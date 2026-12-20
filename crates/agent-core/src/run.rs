@@ -1,5 +1,5 @@
 use crate::AgentAttachment;
-use llm_types::GenerationOptions;
+use model_types::GenerationOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -118,7 +118,7 @@ pub struct RunRecord {
     #[serde(default, skip_serializing)]
     pub provider_snapshot: Option<Value>,
     #[serde(default)]
-    pub model_profile: llm_types::ModelProfile,
+    pub model_profile: model_types::ModelProfile,
     pub status: String,
     pub result: Option<RunResult>,
     pub created_at: u64,

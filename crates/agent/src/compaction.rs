@@ -1,5 +1,5 @@
 use agent_core::{AgentCheckpoint, AgentMessage};
-use llm_types::{ChatRequest, Message};
+use model_types::{ChatRequest, Message};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 

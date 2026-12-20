@@ -1,0 +1,40 @@
+[package]
+name = "model-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Chat and media generation client. Catalog fetch stays in the host."
+
+[features]
+default = ["chat"]
+chat = []
+image = []
+video = []
+speech = []
+media = ["image", "video", "speech"]
+
+[dependencies]
+model-types = { path = "../model-types" }
+async-stream.workspace = true
+bytes = "1"
+futures-core.workspace = true
+futures-util.workspace = true
+http = "1"
+httpdate = "1"
+indexmap = { version = "2", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+secrecy = { version = "0.10", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+pretty_assertions = "1"
+tempfile.workspace = true
+tokio.workspace = true
+wiremock.workspace = true

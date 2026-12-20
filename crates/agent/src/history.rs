@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use agent_core::{AgentMessage, ModelHistoryEntry};
-use llm_types::{ContentPart, Message, ReasoningReplay, Role, ToolCall};
+use model_types::{ContentPart, Message, ReasoningReplay, Role, ToolCall};
 
 pub fn history_to_messages(history: &[AgentMessage]) -> Vec<Message> {
     history.iter().map(message_from_history).collect()
@@ -194,7 +194,7 @@ fn message_from_history(message: &AgentMessage) -> Message {
                 .attachments
                 .iter()
                 .map(|attachment| ContentPart::Image {
-                    image: llm_types::ImageSource::Base64 {
+                    image: model_types::ImageSource::Base64 {
                         media_type: attachment.mime_type.clone(),
                         data: attachment.data.clone(),
                     },

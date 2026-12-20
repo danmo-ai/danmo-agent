@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-可内嵌到产品中的 Rust Agent 运行时：**Run / Agent Loop / 工具注册与调度 / 持久化 Event Journal / 审批 / 压缩 / 崩溃恢复**。宿主只提交任务并订阅结果，不逐步驱动 Step。`llm-client` 同时作为独立 LLM 客户端提供 **Protocol + Dialect** 协议层。
+可内嵌到产品中的 Rust Agent 运行时：**Run / Agent Loop / 工具注册与调度 / 持久化 Event Journal / 审批 / 压缩 / 崩溃恢复**。宿主只提交任务并订阅结果，不逐步驱动 Step。`model-client` 同时作为独立 LLM 客户端提供 **Protocol + Dialect** 协议层。
 
 ## 产品能力
 
@@ -17,7 +17,7 @@
 - **技能按需加载**：`SkillProvider` 提供 `SkillSnapshot`；系统提示词只注入 `<available_skills>` 的名称 / 路径 / 描述，模型需要时用 `read_skill` 读取正文与资源，技能绑定的工具进入同一注册表。
 - **审批、追问与软引导**：支持 `ApprovalFactory`、`SteerFactory`（运行中插入消息）、`WorkspaceResolver`（项目工作区边界）、图片附件与视觉模型门禁。
 - **Timeline 分页与订阅**：`timeline(TimelineQuery)` 提供 after / before 游标分页；`subscribe_timeline` 持续推送 `TimelineItem`（thinking / text / tool_calls 块聚合，`tool.completed` / `tool.error` 等事件）。
-- **LLM Protocol + Dialect**：独立 `llm-client` 支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Gemini GenerateContent；完整描述 DeepSeek、Qwen、Kimi（含 Kimi Code / K3）、GLM、MiniMax 等线上差异（reasoning、历史回放、流式、Usage、软错误），并输出每次调用的有效参数预览。详见 [crates/llm-client/README.md](crates/llm-client/README.md)。
+- **LLM Protocol + Dialect**：独立 `model-client` 支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Gemini GenerateContent；完整描述 DeepSeek、Qwen、Kimi（含 Kimi Code / K3）、GLM、MiniMax 等线上差异（reasoning、历史回放、流式、Usage、软错误），并输出每次调用的有效参数预览。详见 [crates/model-client/README.md](crates/model-client/README.md)。
 
 ## 架构与边界
 
@@ -25,13 +25,13 @@
 宿主产品（danmo-work）
   ├─ models.dev v2 catalog / provider 设置 / SecretStore
   ├─ RunProviderFactory / ApprovalFactory / SteerFactory / SkillProvider
-  └─ llm-client：ResolvedModel / Protocol / Dialect / PreparedChat / HTTP·SSE
+  └─ model-client：ResolvedModel / Protocol / Dialect / PreparedChat / HTTP·SSE
           │ 实现 ChatProvider
           ▼
 danmo-agent：EmbeddedAgent / Run / Agent Loop / Tool Registry / Journal / Recovery
-          │ 仅依赖中立 llm-types
+          │ 仅依赖中立 model-types
           ▼
-llm-types：Message / Tool / ChatRequest / GenerationOptions / ModelProfile
+model-types：Message / Tool / ChatRequest / GenerationOptions / ModelProfile
 ```
 
 | Crate | 职责 |
@@ -44,8 +44,8 @@ llm-types：Message / Tool / ChatRequest / GenerationOptions / ModelProfile
 | `agent-builtin-tools` | 工作区文件 / 搜索 / patch 内置工具（8 个） |
 | `agent-mcp` | MCP stdio / streamable-http 客户端、工具适配与注册/注销 |
 | `agent-proto` | 通用工具执行与 ToolBridge protobuf（不含 Catalog / ModelSettings / 独立 LLM 服务） |
-| `llm-client` | 独立 Protocol + Dialect 模型客户端，模型元数据完全由调用方提供 |
-| `llm-types` | 中立对话消息、工具、生成参数与模型能力契约 |
+| `model-client` | 独立 Protocol + Dialect 模型客户端，模型元数据完全由调用方提供 |
+| `model-types` | 中立对话消息、工具、生成参数与模型能力契约 |
 
 **边界原则**：Agent 不读取产品数据库，也不扫描产品配置；宿主不直接读 `agent.db`、不补写运行状态。工具通过 `ToolHandler` 或远程信封交互，模型通过 `RunProviderFactory` 注入。
 
@@ -61,7 +61,7 @@ agent-core = { path = "../danmo-agent/crates/agent-core" }
 agent-runtime = { path = "../danmo-agent/crates/agent-runtime" }
 agent-store = { path = "../danmo-agent/crates/agent-store" }
 agent-tool-registry = { path = "../danmo-agent/crates/agent-tool-registry" }
-llm-types = { path = "../danmo-agent/crates/llm-types" }
+model-types = { path = "../danmo-agent/crates/model-types" }
 async-trait = "0.1"
 futures-util = "0.3"
 serde_json = "1"
@@ -92,8 +92,8 @@ impl RunProviderFactory for MyProviderFactory {
     ) -> Result<ProviderPreparation, AgentError> {
         Ok(ProviderPreparation {
             provider: self.provider.clone(),
-            profile: llm_types::ModelProfile::default(),
-            generation: llm_types::GenerationOptions::default(),
+            profile: model_types::ModelProfile::default(),
+            generation: model_types::GenerationOptions::default(),
             snapshot: None, // 生产环境写入无密钥的 provider 配置快照
         })
     }
@@ -152,7 +152,7 @@ use agent_core::{ToolAccess, ToolClassification, ToolContext, ToolKind, ToolTrus
 use agent_runtime::{RunError, ToolHandler, ToolResult};
 use agent_tool_registry::ToolDescriptor;
 use async_trait::async_trait;
-use llm_types::Tool;
+use model_types::Tool;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -399,10 +399,10 @@ let agent = agent.with_skill_provider(Arc::new(DiskSkills));
 
 系统提示词只出现技能名称 / 路径 / 描述；模型调用 `read_skill` 才读取正文，上下文不会被所有技能撑满。
 
-### 8. 直接使用 llm-client
+### 8. 直接使用 model-client
 
 ```rust
-use llm_client::{ChatRequest, Credential, LlmClient, Message, RetryPolicy};
+use model_client::{ChatRequest, Credential, LlmClient, Message, RetryPolicy};
 
 let client = LlmClient::builder(resolved_model)            // 由 Resolver 从 ProviderModelMetadata 解析
     .credential(Credential::bearer(api_key))
@@ -418,7 +418,7 @@ let response = client
 println!("{}", response.content);
 ```
 
-流式调用用 `chat_stream`（有背压的 `Stream<Item = Result<ChatEvent>>`），可取消调用用 `chat_cancellable` / `chat_stream_cancellable`；`prepare_chat` 可在发送前预览归一化参数与 Dialect 映射后的有效值。完整示例见 [crates/llm-client/examples/custom_metadata.rs](crates/llm-client/examples/custom_metadata.rs) 与 [crates/llm-client/README.md](crates/llm-client/README.md)。
+流式调用用 `chat_stream`（有背压的 `Stream<Item = Result<ChatEvent>>`），可取消调用用 `chat_cancellable` / `chat_stream_cancellable`；`prepare_chat` 可在发送前预览归一化参数与 Dialect 映射后的有效值。完整示例见 [crates/model-client/examples/custom_metadata.rs](crates/model-client/examples/custom_metadata.rs) 与 [crates/model-client/README.md](crates/model-client/README.md)。
 
 ### 9. 压缩长会话
 
@@ -449,7 +449,7 @@ println!("{}", checkpoint.summary);
 
 ## 与 danmo-work 的关系
 
-`danmo-work` 拥有 models.dev v2 provider/model 目录、同步缓存、连接设置、启用模型、生成默认值、SecretStore 和 Native 设置 API。它使用 `llm-client` 构造模型客户端，并将其实现为 Agent 的 `ChatProvider`。Agent 不读取 Work 数据库，也不扫描 Work 配置。数据库拆分与接口约定见 [docs/database-split.md](docs/database-split.md)、[docs/embed-sdk-boundary.md](docs/embed-sdk-boundary.md)。
+`danmo-work` 拥有 models.dev v2 provider/model 目录、同步缓存、连接设置、启用模型、生成默认值、SecretStore 和 Native 设置 API。它使用 `model-client` 构造模型客户端，并将其实现为 Agent 的 `ChatProvider`。Agent 不读取 Work 数据库，也不扫描 Work 配置。数据库拆分与接口约定见 [docs/database-split.md](docs/database-split.md)、[docs/embed-sdk-boundary.md](docs/embed-sdk-boundary.md)。
 
 Loop、Turn Log、取消与崩溃恢复的设计见 [docs/agent-loop.md](docs/agent-loop.md)。
 
@@ -459,8 +459,8 @@ Loop、Turn Log、取消与崩溃恢复的设计见 [docs/agent-loop.md](docs/ag
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo doc -p llm-client --no-deps
-cargo run -p llm-client --example custom_metadata
+cargo doc -p model-client --no-deps
+cargo run -p model-client --example custom_metadata
 ```
 
 ## License

@@ -10,7 +10,7 @@ futures-util.workspace = true
 agent-core = { path = "../agent-core" }
 agent-runtime = { path = "../agent-runtime" }
 async-trait.workspace = true
-llm-types.workspace = true
+model-types.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

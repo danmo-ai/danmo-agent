@@ -14,7 +14,7 @@ dependencies = [
  "encoding_rs",
  "globset",
  "ignore",
- "llm-types",
+ "model-types",
  "path-clean",
  "regex",
  "serde",
@@ -30,7 +30,7 @@ dependencies = [
 name = "agent-core"
 version = "0.1.0"
 dependencies = [
- "llm-types",
+ "model-types",
  "serde",
  "serde_json",
 ]
@@ -43,7 +43,7 @@ dependencies = [
  "agent-runtime",
  "agent-tool-registry",
  "async-trait",
- "llm-types",
+ "model-types",
  "reqwest",
  "serde",
  "serde_json",
@@ -70,7 +70,7 @@ dependencies = [
  "agent-core",
  "async-trait",
  "futures",
- "llm-types",
+ "model-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -102,7 +102,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "hyper-util",
- "llm-types",
+ "model-types",
  "reqwest",
  "serde",
  "serde_json",
@@ -361,7 +361,7 @@ dependencies = [
  "dashmap",
  "futures-core",
  "futures-util",
- "llm-types",
+ "model-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -1047,40 +1047,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
-name = "llm-client"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "bytes",
- "futures-core",
- "futures-util",
- "http",
- "httpdate",
- "indexmap 2.15.0",
- "llm-types",
- "pretty_assertions",
- "reqwest",
- "secrecy",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
- "wiremock",
-]
-
-[[package]]
-name = "llm-types"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1128,6 +1094,40 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "model-client"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "bytes",
+ "futures-core",
+ "futures-util",
+ "http",
+ "httpdate",
+ "indexmap 2.15.0",
+ "model-types",
+ "pretty_assertions",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "wiremock",
+]
+
+[[package]]
+name = "model-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

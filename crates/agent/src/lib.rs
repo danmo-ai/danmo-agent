@@ -49,8 +49,8 @@ pub enum AgentError {
 
 pub struct ProviderPreparation {
     pub provider: Arc<dyn ChatProvider>,
-    pub profile: llm_types::ModelProfile,
-    pub generation: llm_types::GenerationOptions,
+    pub profile: model_types::ModelProfile,
+    pub generation: model_types::GenerationOptions,
     pub snapshot: Option<Value>,
 }
 
@@ -374,15 +374,15 @@ impl EmbeddedAgent {
             ..Default::default()
         };
         let preparation = self.inner.providers.provider_for(&request, None).await?;
-        let chat_request = llm_types::ChatRequest {
+        let chat_request = model_types::ChatRequest {
             messages: vec![
-                llm_types::Message::new(
-                    llm_types::Role::System,
-                    vec![llm_types::ContentPart::text(
+                model_types::Message::new(
+                    model_types::Role::System,
+                    vec![model_types::ContentPart::text(
                         "You are a session title generator. Generate a concise title (max 8 words) for the given session description. Reply with ONLY the title, no extra text.",
                     )],
                 ),
-                llm_types::Message::user(content),
+                model_types::Message::user(content),
             ],
             ..Default::default()
         };
@@ -858,8 +858,8 @@ impl EmbeddedAgent {
         self,
         record: RunRecord,
         provider: Arc<dyn ChatProvider>,
-        profile: llm_types::ModelProfile,
-        generation: llm_types::GenerationOptions,
+        profile: model_types::ModelProfile,
+        generation: model_types::GenerationOptions,
         mut execution: ExecutionPreparation,
         cancellation: CancellationToken,
         resumed: bool,
@@ -937,9 +937,9 @@ impl EmbeddedAgent {
             &file_changes,
             Some(&record.request.runtime_environment),
         );
-        let mut messages = vec![llm_types::Message::new(
-            llm_types::Role::System,
-            vec![llm_types::ContentPart::text(system)],
+        let mut messages = vec![model_types::Message::new(
+            model_types::Role::System,
+            vec![model_types::ContentPart::text(system)],
         )];
         match retained_resume_history(&self.inner.store, &record, checkpoint.as_ref()) {
             Ok(history) => messages.extend(history),
@@ -1189,7 +1189,7 @@ fn retained_resume_history(
     store: &SqliteRunStore,
     record: &RunRecord,
     checkpoint: Option<&AgentCheckpoint>,
-) -> Result<Vec<llm_types::Message>, AgentError> {
+) -> Result<Vec<model_types::Message>, AgentError> {
     let runs = store.session_runs(&record.request.external_session_id)?;
     let retain_from = checkpoint
         .map(|value| value.retain_from_turn_id.as_str())
@@ -1465,8 +1465,8 @@ mod tests {
         ) -> Result<ProviderPreparation, AgentError> {
             Ok(ProviderPreparation {
                 provider: self.provider.clone(),
-                profile: llm_types::ModelProfile::default(),
-                generation: llm_types::GenerationOptions::default(),
+                profile: model_types::ModelProfile::default(),
+                generation: model_types::GenerationOptions::default(),
                 snapshot: None,
             })
         }
@@ -1484,8 +1484,8 @@ mod tests {
         ) -> Result<ProviderPreparation, AgentError> {
             Ok(ProviderPreparation {
                 provider: self.provider.clone(),
-                profile: llm_types::ModelProfile::default(),
-                generation: llm_types::GenerationOptions::default(),
+                profile: model_types::ModelProfile::default(),
+                generation: model_types::GenerationOptions::default(),
                 snapshot: None,
             })
         }
@@ -1540,8 +1540,8 @@ mod tests {
     #[tokio::test]
     async fn skills_are_injected_read_on_demand_and_bound_to_tools() {
         let provider = Arc::new(TraceChatProvider::with_responses(vec![
-            llm_types::ChatResponse {
-                tool_calls: vec![llm_types::ToolCall::new(
+            model_types::ChatResponse {
+                tool_calls: vec![model_types::ToolCall::new(
                     "read-skill-id",
                     "read_skill",
                     json!({"path":"{project}/skills/beta"}),
@@ -2039,7 +2039,7 @@ mod tests {
     #[tokio::test]
     async fn journal_projects_reasoning_timeline_and_replays_provider_fields() {
         let provider = Arc::new(TraceChatProvider::with_responses(vec![
-            llm_types::ChatResponse {
+            model_types::ChatResponse {
                 content: "first".into(),
                 reasoning: "think".into(),
                 reasoning_signature: Some("sig".into()),
@@ -2162,8 +2162,8 @@ mod tests {
             fn name(&self) -> &str {
                 "context_tool"
             }
-            fn schema(&self) -> llm_types::Tool {
-                llm_types::Tool {
+            fn schema(&self) -> model_types::Tool {
+                model_types::Tool {
                     name: "context_tool".into(),
                     description: Some("capture context".into()),
                     parameters: json!({"type":"object"}),
@@ -2842,9 +2842,9 @@ mod tests {
     impl ChatProvider for PanickingProvider {
         async fn chat(
             &self,
-            _request: llm_types::ChatRequest,
+            _request: model_types::ChatRequest,
             _cancellation: CancellationToken,
-        ) -> Result<llm_types::ChatResponse, RunError> {
+        ) -> Result<model_types::ChatResponse, RunError> {
             panic!("provider exploded");
         }
     }

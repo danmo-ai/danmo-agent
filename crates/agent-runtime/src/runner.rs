@@ -6,7 +6,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures::FutureExt;
-use llm_types::{
+use model_types::{
     ChatRequest, ChatResponse, ContentPart, GenerationOptions, Message, ModelProfile,
     ReasoningReplay, Role, Tool, ToolCall, ToolChoice,
 };
@@ -1646,7 +1646,7 @@ pub fn user_message_with_attachments(
 ) -> Message {
     let mut parts = text_parts(content);
     parts.extend(attachments.iter().map(|attachment| ContentPart::Image {
-        image: llm_types::ImageSource::Base64 {
+        image: model_types::ImageSource::Base64 {
             media_type: attachment.mime_type.clone(),
             data: attachment.data.clone(),
         },
@@ -1730,8 +1730,8 @@ fn tool_result_message(call_id: &str, name: &str, content: &str, parts: &[Conten
     for part in parts {
         if let ContentPart::Image { image } = part {
             let keep = match image {
-                llm_types::ImageSource::Base64 { data, .. } => !data.is_empty(),
-                llm_types::ImageSource::Url { url } => !url.is_empty(),
+                model_types::ImageSource::Base64 { data, .. } => !data.is_empty(),
+                model_types::ImageSource::Url { url } => !url.is_empty(),
             };
             if keep {
                 content_parts.push(part.clone());
@@ -1748,7 +1748,7 @@ fn user_message_attachments(message: &Message) -> Vec<Value> {
     let mut out = vec![];
     for part in &message.content {
         if let ContentPart::Image {
-            image: llm_types::ImageSource::Base64 { media_type, data },
+            image: model_types::ImageSource::Base64 { media_type, data },
         } = part
         {
             if data.is_empty() {
@@ -2402,8 +2402,8 @@ fn estimate_turn_tokens(messages: &[Message]) -> u64 {
         for part in &message.content {
             if let ContentPart::Image { image } = part {
                 let has_data = match image {
-                    llm_types::ImageSource::Base64 { data, .. } => !data.is_empty(),
-                    llm_types::ImageSource::Url { url } => !url.is_empty(),
+                    model_types::ImageSource::Base64 { data, .. } => !data.is_empty(),
+                    model_types::ImageSource::Url { url } => !url.is_empty(),
                 };
                 if has_data {
                     tokens += 1600;
@@ -2678,7 +2678,7 @@ mod extended_compaction_tests {
         let with_image = estimate_turn_tokens(&[{
             let mut message = Message::user("hi");
             message.content.push(ContentPart::Image {
-                image: llm_types::ImageSource::Base64 {
+                image: model_types::ImageSource::Base64 {
                     media_type: "image/png".into(),
                     data: "aGk=".into(),
                 },

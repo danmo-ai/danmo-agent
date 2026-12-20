@@ -9,7 +9,7 @@ license.workspace = true
 agent-core = { path = "../agent-core" }
 agent-runtime = { path = "../agent-runtime" }
 agent-tool-registry = { path = "../agent-tool-registry" }
-llm-types.workspace = true
+model-types.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 encoding_rs = "0.8"

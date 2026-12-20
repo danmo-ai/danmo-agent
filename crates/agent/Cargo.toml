@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-llm-types.workspace = true
+model-types.workspace = true
 agent-core = { path = "../agent-core" }
 agent-runtime = { path = "../agent-runtime" }
 agent-store = { path = "../agent-store" }
