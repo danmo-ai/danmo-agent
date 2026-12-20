@@ -1636,7 +1636,19 @@ fn append_call_time_context(
                 &content[context.len()..]
             )
         };
-        messages.push(Message::user(wrapped));
+        // Keep call-time environment in the same user message as the current
+        // goal. A separate trailing user message makes some models treat the
+        // environment as the newest instruction and ignore the actual goal.
+        if let Some(index) = messages
+            .iter()
+            .rposition(|message| message.role == Role::User)
+        {
+            messages[index]
+                .content
+                .insert(0, ContentPart::text(format!("{wrapped}\n\n")));
+        } else {
+            messages.push(Message::user(wrapped));
+        }
     }
     messages
 }
@@ -2446,6 +2458,38 @@ fn messages_byte_size(messages: &[Message]) -> usize {
 #[cfg(test)]
 mod compaction_tests {
     use super::*;
+
+    #[test]
+    fn call_time_context_stays_with_the_current_goal() {
+        let messages = vec![
+            Message::user("previous goal"),
+            Message::assistant("previous answer"),
+            Message::user("current goal"),
+        ];
+        let result = append_call_time_context(messages, "workspace=/tmp/film", false);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].text_content(), "previous goal");
+        assert_eq!(
+            result[2].text_content(),
+            "<turn-context>\nworkspace=/tmp/film\n</turn-context>\n\ncurrent goal"
+        );
+    }
+
+    #[test]
+    fn call_time_context_preserves_current_goal_attachments() {
+        let mut current = Message::user("current goal");
+        current.content.push(ContentPart::Image {
+            image: model_types::ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "aGk=".into(),
+            },
+        });
+        let result = append_call_time_context(vec![current], "episode_id=ep1", false);
+        assert_eq!(result.len(), 1);
+        assert!(result[0].text_content().ends_with("current goal"));
+        assert!(matches!(result[0].content[1], ContentPart::Text { .. }));
+        assert!(matches!(result[0].content[2], ContentPart::Image { .. }));
+    }
 
     #[test]
     fn read_skill_is_stubbed_even_when_short_and_ask_user_is_pinned() {

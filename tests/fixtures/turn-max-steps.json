@@ -17,18 +17,7 @@
           },
           {
             "Role": "user",
-            "Content": "\u003csystem-reminder\u003e\nCRITICAL - MAXIMUM STEPS REACHED\n\nThis agent has reached its maximum step limit. Tools are NO LONGER available.\n\nSTRICT REQUIREMENTS:\n1. Do NOT attempt any more tool calls\n2. MUST provide a text-only response summarizing what was accomplished\n3. List any remaining tasks that were NOT completed\n4. Recommend what the user should do next\n\nThis is your FINAL response for this turn.\n\u003c/system-reminder\u003e",
-            "Parts": null,
-            "ToolCalls": [],
-            "ToolCallID": "",
-            "Name": "",
-            "ReasoningContent": "",
-            "ReasoningSignature": "",
-            "ReasoningRedacted": ""
-          },
-          {
-            "Role": "user",
-            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Content": "<turn-context>\nCurrent time: <normalized>)\nWorking directory: <normalized>Model: mock/model\n</turn-context>\n\n<system-reminder>\nCRITICAL - MAXIMUM STEPS REACHED\n\nThis agent has reached its maximum step limit. Tools are NO LONGER available.\n\nSTRICT REQUIREMENTS:\n1. Do NOT attempt any more tool calls\n2. MUST provide a text-only response summarizing what was accomplished\n3. List any remaining tasks that were NOT completed\n4. Recommend what the user should do next\n\nThis is your FINAL response for this turn.\n</system-reminder>",
             "Parts": null,
             "ToolCalls": null,
             "ToolCallID": "",
@@ -115,7 +104,7 @@
     {
       "type": "user",
       "data": {
-        "content": "\u003csystem-reminder\u003e\nCRITICAL - MAXIMUM STEPS REACHED\n\nThis agent has reached its maximum step limit. Tools are NO LONGER available.\n\nSTRICT REQUIREMENTS:\n1. Do NOT attempt any more tool calls\n2. MUST provide a text-only response summarizing what was accomplished\n3. List any remaining tasks that were NOT completed\n4. Recommend what the user should do next\n\nThis is your FINAL response for this turn.\n\u003c/system-reminder\u003e"
+        "content": "<system-reminder>\nCRITICAL - MAXIMUM STEPS REACHED\n\nThis agent has reached its maximum step limit. Tools are NO LONGER available.\n\nSTRICT REQUIREMENTS:\n1. Do NOT attempt any more tool calls\n2. MUST provide a text-only response summarizing what was accomplished\n3. List any remaining tasks that were NOT completed\n4. Recommend what the user should do next\n\nThis is your FINAL response for this turn.\n</system-reminder>"
       }
     },
     {

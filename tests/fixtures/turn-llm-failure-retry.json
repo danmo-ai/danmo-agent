@@ -6,18 +6,7 @@
         "Messages": [
           {
             "Role": "user",
-            "Content": "hi",
-            "Parts": null,
-            "ToolCalls": [],
-            "ToolCallID": "",
-            "Name": "",
-            "ReasoningContent": "",
-            "ReasoningSignature": "",
-            "ReasoningRedacted": ""
-          },
-          {
-            "Role": "user",
-            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Content": "<turn-context>\nCurrent time: <normalized>)\nWorking directory: <normalized>Model: mock/model\n</turn-context>\n\nhi",
             "Parts": null,
             "ToolCalls": null,
             "ToolCallID": "",
@@ -60,18 +49,7 @@
           },
           {
             "Role": "user",
-            "Content": "[System: LLM call failed — temporary llm failure. Please retry or respond in text.]",
-            "Parts": null,
-            "ToolCalls": [],
-            "ToolCallID": "",
-            "Name": "",
-            "ReasoningContent": "",
-            "ReasoningSignature": "",
-            "ReasoningRedacted": ""
-          },
-          {
-            "Role": "user",
-            "Content": "\u003cturn-context\u003e\nCurrent time: \u003cnormalized\u003e)\nWorking directory: \u003cnormalized\u003eModel: mock/model\n\u003c/turn-context\u003e",
+            "Content": "<turn-context>\nCurrent time: <normalized>)\nWorking directory: <normalized>Model: mock/model\n</turn-context>\n\n[System: LLM call failed — temporary llm failure. Please retry or respond in text.]",
             "Parts": null,
             "ToolCalls": null,
             "ToolCallID": "",

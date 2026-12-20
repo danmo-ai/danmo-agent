@@ -1720,6 +1720,66 @@ mod tests {
             .any(|entry| entry.data.to_string().contains("<plan-mode>")));
     }
     #[tokio::test]
+    async fn sequential_turns_send_turn_context_with_the_current_goal() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("intent done"),
+            TraceChatProvider::text("execution done"),
+        ]));
+        let agent = EmbeddedAgent::new(
+            Arc::new(SqliteRunStore::in_memory().unwrap()),
+            Arc::new(FixedProviderFactory {
+                provider: provider.clone(),
+            }),
+            Arc::new(ToolCatalog::default()),
+        );
+        let mut current_run_id = String::new();
+        for (index, goal) in ["author shot intent", "author direction execution"]
+            .into_iter()
+            .enumerate()
+        {
+            let accepted = agent
+                .submit(SubmitRun {
+                    command_id: format!("film-turn-{index}"),
+                    external_session_id: "blueprint-ep1".into(),
+                    external_turn_id: format!("turn-{index}"),
+                    model: agent_core::ModelSelection {
+                        provider_config_id: "mock".into(),
+                        model_id: "mock/model".into(),
+                        scope: String::new(),
+                    },
+                    goal: goal.into(),
+                    context: "workspace=/tmp/film; episode_id=ep1".into(),
+                    max_steps: 5,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                agent.wait_result(&accepted.run_id).await.unwrap().status,
+                "completed"
+            );
+            current_run_id = accepted.run_id;
+        }
+
+        let exchanges = provider.exchanges();
+        let messages = exchanges[1].request["Messages"].as_array().unwrap();
+        let current = messages.last().unwrap()["Content"].as_str().unwrap();
+        assert!(current.contains("author direction execution"));
+        assert!(current
+            .contains("<turn-context>\nworkspace=/tmp/film; episode_id=ep1\n</turn-context>"));
+        assert!(
+            current.find("<turn-context>").unwrap()
+                < current.find("author direction execution").unwrap()
+        );
+        assert!(exchanges[1].request["Messages"]
+            .to_string()
+            .contains("author shot intent"));
+        let journal = agent.model_history(&current_run_id).unwrap();
+        assert_eq!(journal[0].data["content"], "author direction execution");
+        assert!(!journal[0].data.to_string().contains("turn-context"));
+    }
+
+    #[tokio::test]
     async fn resume_keeps_session_history_and_does_not_dedupe_current_goal_across_turns() {
         let store = Arc::new(SqliteRunStore::in_memory().unwrap());
         let provider = Arc::new(TraceChatProvider::with_responses(vec![
