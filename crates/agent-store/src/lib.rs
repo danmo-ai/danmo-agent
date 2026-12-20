@@ -687,13 +687,10 @@ impl SqliteRunStore {
         if !ascending {
             entries.reverse();
         }
-        if entries.len() > limit {
-            if ascending {
-                entries.truncate(limit);
-            } else {
-                entries = entries.split_off(entries.len() - limit);
-            }
-        }
+        // Keep the +1 probe entry: callers such as EmbeddedAgent::timeline
+        // detect further pages from the extra row and truncate themselves.
+        // Truncating here hid the probe, so has_newer was always false and
+        // paginated readers (turn exports) stopped at the first 500 events.
         Ok(entries)
     }
 
@@ -1019,6 +1016,36 @@ mod tests {
     use super::*;
     use agent_core::SubmitRun;
     use serde_json::json;
+
+    #[test]
+    fn timeline_pages_keep_the_probe_entry_beyond_500() {
+        let store = SqliteRunStore::in_memory().unwrap();
+        let mut record = run("cmd-page");
+        record.request.external_session_id = "session-page".into();
+        store.create_run(&record).unwrap();
+        for index in 0..505 {
+            store
+                .append_journal(
+                    "run-1",
+                    "step.started",
+                    json!({"index": index}),
+                    false,
+                    true,
+                )
+                .unwrap();
+        }
+        let query = |after: u64| TimelineQuery {
+            session_id: "session-page".into(),
+            after: Some(after),
+            before: None,
+            limit: 500,
+            run_id: None,
+        };
+        let first = store.timeline_entries(&query(0)).unwrap();
+        assert_eq!(first.len(), 501, "500 rows plus the has-newer probe");
+        let rest = store.timeline_entries(&query(first[499].id)).unwrap();
+        assert_eq!(rest.len(), 5, "second page carries the remaining rows");
+    }
 
     fn run(command_id: &str) -> RunRecord {
         RunRecord {
