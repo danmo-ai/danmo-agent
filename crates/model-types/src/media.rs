@@ -112,7 +112,16 @@ pub struct MediaCapability {
     #[serde(default)]
     pub native_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_sec: Option<f64>,
+    /// Discrete clip lengths, for models that only accept fixed tiers (e.g. 5 or 10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duration_options_sec: Vec<f64>,
+    /// First/last-frame requests take their aspect ratio from the frame image,
+    /// so an explicit `aspect_ratio` is rejected or ignored by the vendor.
+    #[serde(default)]
+    pub first_frame_sets_aspect: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_reference_images: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -189,10 +198,44 @@ impl VideoRequest {
                 cap.model_id
             ));
         }
+        if let (Some(duration), Some(min)) = (self.duration_sec, cap.min_duration_sec) {
+            if duration < min {
+                return Err(format!(
+                    "duration {duration}s is below model {} min {min}s",
+                    cap.model_id
+                ));
+            }
+        }
         if let (Some(duration), Some(max)) = (self.duration_sec, cap.max_duration_sec) {
             if duration > max {
                 return Err(format!(
                     "duration {duration}s exceeds model {} max {max}s",
+                    cap.model_id
+                ));
+            }
+        }
+        if let Some(duration) = self.duration_sec {
+            if !cap.duration_options_sec.is_empty()
+                && !cap
+                    .duration_options_sec
+                    .iter()
+                    .any(|option| (option - duration).abs() < 1e-6)
+            {
+                return Err(format!(
+                    "duration {duration}s is not one of model {} tiers {:?}",
+                    cap.model_id, cap.duration_options_sec
+                ));
+            }
+        }
+        if let Some(resolution) = &self.resolution {
+            if !cap.supported_resolutions.is_empty()
+                && !cap
+                    .supported_resolutions
+                    .iter()
+                    .any(|tier| tier.eq_ignore_ascii_case(resolution))
+            {
+                return Err(format!(
+                    "model {} does not support resolution {resolution}",
                     cap.model_id
                 ));
             }
@@ -206,6 +249,43 @@ impl VideoRequest {
             }
         }
         Ok(())
+    }
+}
+
+impl MediaCapability {
+    /// Smallest clip length the model can generate that covers `planned` seconds.
+    /// The caller trims the clip back to `planned`, so this only rounds up.
+    pub fn generation_duration(&self, planned: f64) -> Result<f64, String> {
+        if !planned.is_finite() || planned <= 0.0 {
+            return Err("planned duration must be a positive finite number".into());
+        }
+        if !self.duration_options_sec.is_empty() {
+            return self
+                .duration_options_sec
+                .iter()
+                .copied()
+                .filter(|option| *option + 1e-6 >= planned)
+                .min_by(f64::total_cmp)
+                .ok_or_else(|| {
+                    format!(
+                        "planned {planned}s exceeds every model {} duration tier {:?}",
+                        self.model_id, self.duration_options_sec
+                    )
+                });
+        }
+        let mut seconds = (planned - 1e-6).ceil();
+        if let Some(min) = self.min_duration_sec {
+            seconds = seconds.max(min);
+        }
+        if let Some(max) = self.max_duration_sec {
+            if seconds > max {
+                return Err(format!(
+                    "planned {planned}s exceeds model {} max {max}s",
+                    self.model_id
+                ));
+            }
+        }
+        Ok(seconds)
     }
 }
 

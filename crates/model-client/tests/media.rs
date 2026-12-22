@@ -92,56 +92,6 @@ async fn qwen_image_t2i_uses_text2image_without_name_guessing() {
 }
 
 #[tokio::test]
-async fn minimax_h3_native_path_and_frames() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/hailuo/v2/video_generation"))
-        .and(body_partial_json(json!({
-            "model": "MiniMax-H3", "first_frame_image": "https://x/a.png",
-            "last_frame_image": "https://x/b.png"
-        })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "task_id": "v_1" })))
-        .mount(&server)
-        .await;
-    let task = client(&server, "minimax_hailuo_video")
-        .create_video(VideoRequest {
-            model: "MiniMax-H3".into(),
-            prompt: "walk".into(),
-            first_frame_image: Some("https://x/a.png".into()),
-            last_frame_image: Some("https://x/b.png".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(task.id, "v_1");
-}
-
-#[tokio::test]
-async fn minimax_h3_relay_uses_normalized_path() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v2/video_generation"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "task_id": "v_2" })))
-        .mount(&server)
-        .await;
-    let mut ep = endpoint("minimax_hailuo_video", &server);
-    ep.flavor = EndpointFlavor::Relay;
-    let client = MediaClient::builder(ep, &builtin_registry())
-        .unwrap()
-        .build()
-        .unwrap();
-    let task = client
-        .create_video(VideoRequest {
-            model: "MiniMax-H3".into(),
-            prompt: "walk".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(task.id, "v_2");
-}
-
-#[tokio::test]
 async fn wan3_video_sends_async_header_and_media_list() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

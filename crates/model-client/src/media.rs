@@ -37,7 +37,7 @@ pub enum MediaError {
 }
 
 /// Whether the endpoint is the vendor's native API or a normalizing relay.
-/// Protocols use this to pick native vs relay paths (e.g. MiniMax H3).
+/// No shipped protocol currently needs different paths for the two.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EndpointFlavor {
     #[default]
@@ -302,6 +302,7 @@ fn parse_task(raw: &Value, kind: MediaKind) -> MediaTask {
                 .and_then(|output| output.get("task_status"))
                 .and_then(Value::as_str)
         })
+        .or_else(|| raw.pointer("/task/status").and_then(Value::as_str))
         .unwrap_or(if result_url.is_some() {
             "completed"
         } else {
@@ -379,6 +380,11 @@ fn first_url(raw: &Value) -> Option<String> {
             return Some(url.to_string());
         }
     }
+    for pointer in ["/content/video_url", "/task/content/url"] {
+        if let Some(url) = raw.pointer(pointer).and_then(Value::as_str) {
+            return Some(url.to_string());
+        }
+    }
     None
 }
 
@@ -389,9 +395,72 @@ fn unsupported(protocol: &str, capability: &'static str) -> MediaError {
     }
 }
 
+/// Every video field a caller sets must reach the wire or fail here.
+fn reject_fields(protocol: &str, fields: &[(bool, &'static str)]) -> Result<(), MediaError> {
+    match fields.iter().find(|(set, _)| *set) {
+        Some((_, capability)) => Err(unsupported(protocol, capability)),
+        None => Ok(()),
+    }
+}
+
+fn whole_seconds(protocol: &str, duration: f64) -> Result<i64, MediaError> {
+    if (duration - duration.round()).abs() > 1e-6 {
+        return Err(MediaError::Invalid(format!(
+            "{protocol} takes whole seconds, got {duration}; round up to a model tier first"
+        )));
+    }
+    Ok(duration.round() as i64)
+}
+
+fn has_references(v: &VideoRequest) -> bool {
+    !v.reference_image_urls.is_empty()
+        || v.reference_video_url.is_some()
+        || v.reference_audio_url.is_some()
+}
+
+/// Frame-anchored and reference-guided generation are separate vendor modes.
+fn check_frame_mode(protocol: &str, v: &VideoRequest) -> Result<(), MediaError> {
+    let framed = v.first_frame_image.is_some() || v.last_frame_image.is_some();
+    if framed && has_references(v) {
+        return Err(MediaError::Invalid(format!(
+            "{protocol} cannot mix first/last frames with reference media"
+        )));
+    }
+    Ok(())
+}
+
+/// The `content` array shared by the Volcengine Ark and MiniMax v2 video APIs.
+fn role_content(prompt: String, v: &VideoRequest) -> Vec<Value> {
+    let mut content = vec![json!({ "type": "text", "text": prompt })];
+    let images = v
+        .first_frame_image
+        .iter()
+        .map(|url| (url, "first_frame"))
+        .chain(v.last_frame_image.iter().map(|url| (url, "last_frame")))
+        .chain(
+            v.reference_image_urls
+                .iter()
+                .map(|url| (url, "reference_image")),
+        );
+    for (url, role) in images {
+        content.push(json!({ "type": "image_url", "image_url": { "url": url }, "role": role }));
+    }
+    if let Some(url) = &v.reference_video_url {
+        content.push(
+            json!({ "type": "video_url", "video_url": { "url": url }, "role": "reference_video" }),
+        );
+    }
+    if let Some(url) = &v.reference_audio_url {
+        content.push(
+            json!({ "type": "audio_url", "audio_url": { "url": url }, "role": "reference_audio" }),
+        );
+    }
+    content
+}
+
 // ---- protocols -----------------------------------------------------------
 
-/// MiniMax H3 (Hailuo) video. Native `/hailuo/v2`, relay `/v2`.
+/// MiniMax H3 (Hailuo) video, v2 multimodal API.
 pub struct MiniMaxHailuoVideo;
 impl MediaProtocol for MiniMaxHailuoVideo {
     fn id(&self) -> &'static str {
@@ -403,29 +472,56 @@ impl MediaProtocol for MiniMaxHailuoVideo {
     fn create(
         &self,
         request: &MediaRequest,
-        endpoint: &MediaEndpoint,
+        _endpoint: &MediaEndpoint,
     ) -> Result<MediaHttpRequest, MediaError> {
         let MediaRequest::Video(v) = request else {
             return Err(unsupported(self.id(), "video only"));
         };
-        let path = match endpoint.flavor {
-            EndpointFlavor::Relay => "/v2/video_generation",
-            EndpointFlavor::Native => "/hailuo/v2/video_generation",
-        };
-        let mut body = json!({ "model": v.model, "prompt": v.prompt });
-        if let Some(frame) = &v.first_frame_image {
-            body["first_frame_image"] = json!(frame);
+        reject_fields(
+            self.id(),
+            &[
+                (!v.negative_prompt.trim().is_empty(), "negative_prompt"),
+                (v.fps.is_some(), "fps"),
+            ],
+        )?;
+        check_frame_mode(self.id(), v)?;
+        let framed = v.first_frame_image.is_some() || v.last_frame_image.is_some();
+        let resolution = v
+            .resolution
+            .as_deref()
+            .ok_or_else(|| MediaError::Invalid("minimax video requires a resolution".into()))?;
+        let duration = v
+            .duration_sec
+            .ok_or_else(|| MediaError::Invalid("minimax video requires a duration".into()))?;
+        let mut body = json!({
+            "model": v.model,
+            "content": role_content(v.prompt.clone(), v),
+            "resolution": resolution,
+            "duration": whole_seconds(self.id(), duration)?,
+            "generate_audio": v.generate_audio,
+        });
+        let ratio = v
+            .aspect_ratio
+            .as_deref()
+            .filter(|ratio| *ratio != "adaptive");
+        match ratio {
+            Some(_) if framed => {
+                return Err(MediaError::Invalid(
+                    "minimax frame-to-video takes its aspect ratio from the frame image".into(),
+                ))
+            }
+            Some(ratio) => body["ratio"] = json!(ratio),
+            None if !framed && !has_references(v) => {
+                return Err(MediaError::Invalid(
+                    "minimax text-to-video requires an aspect ratio".into(),
+                ))
+            }
+            None => {}
         }
-        if let Some(frame) = &v.last_frame_image {
-            body["last_frame_image"] = json!(frame);
-        }
-        if let Some(video) = &v.reference_video_url {
-            body["reference_video"] = json!(video);
-        }
-        Ok(post(path, body))
+        Ok(post("/v2/video_generation", body))
     }
     fn poll(&self, task_id: &str, _endpoint: &MediaEndpoint) -> MediaHttpRequest {
-        get(format!("/v1/query/video_generation?task_id={task_id}"))
+        get(format!("/v2/query/video_generation/{task_id}"))
     }
 }
 
@@ -456,6 +552,13 @@ impl MediaProtocol for AlibabaVideoSynthesis {
         let MediaRequest::Video(v) = request else {
             return Err(unsupported(self.id(), "video only"));
         };
+        reject_fields(
+            self.id(),
+            &[
+                (!v.negative_prompt.trim().is_empty(), "negative_prompt"),
+                (v.fps.is_some(), "fps"),
+            ],
+        )?;
         let mut media = Vec::new();
         if let Some(frame) = &v.first_frame_image {
             media.push(json!({ "type": "first_frame", "url": frame }));
@@ -484,7 +587,7 @@ impl MediaProtocol for AlibabaVideoSynthesis {
             parameters["ratio"] = json!(ratio);
         }
         if let Some(duration) = v.duration_sec {
-            parameters["duration"] = json!(duration.round() as i64);
+            parameters["duration"] = json!(whole_seconds(self.id(), duration)?);
         }
         let body = json!({ "model": v.model, "input": input, "parameters": parameters });
         let mut request = post(
@@ -681,7 +784,7 @@ impl MediaProtocol for VolcengineImage {
     }
 }
 
-/// Volcengine video (contents/generations/tasks, async).
+/// Volcengine Ark video (contents/generations/tasks, async).
 pub struct VolcengineVideo;
 impl MediaProtocol for VolcengineVideo {
     fn id(&self) -> &'static str {
@@ -698,18 +801,39 @@ impl MediaProtocol for VolcengineVideo {
         let MediaRequest::Video(v) = request else {
             return Err(unsupported(self.id(), "video only"));
         };
+        reject_fields(self.id(), &[(v.fps.is_some(), "fps")])?;
+        check_frame_mode(self.id(), v)?;
+        if v.last_frame_image.is_some() && v.first_frame_image.is_none() {
+            return Err(unsupported(self.id(), "last_frame without first_frame"));
+        }
+        if v.reference_audio_url.is_some()
+            && v.reference_image_urls.is_empty()
+            && v.reference_video_url.is_none()
+        {
+            return Err(unsupported(
+                self.id(),
+                "reference_audio without image or video",
+            ));
+        }
+        // Ark has no negative prompt field, so the constraint travels in the text.
         let mut prompt = v.prompt.clone();
         if !v.negative_prompt.trim().is_empty() {
             prompt = format!("{prompt}\nAvoid: {}", v.negative_prompt);
         }
-        let mut content = vec![json!({ "type": "text", "text": prompt })];
-        for url in &v.reference_image_urls {
-            content.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+        let mut body = json!({
+            "model": v.model,
+            "content": role_content(prompt, v),
+            "generate_audio": v.generate_audio,
+        });
+        if let Some(resolution) = &v.resolution {
+            body["resolution"] = json!(resolution.to_ascii_lowercase());
         }
-        if let Some(video) = &v.reference_video_url {
-            content.push(json!({ "type": "video_url", "video_url": { "url": video } }));
+        if let Some(ratio) = &v.aspect_ratio {
+            body["ratio"] = json!(ratio);
         }
-        let body = json!({ "model": v.model, "content": content });
+        if let Some(duration) = v.duration_sec {
+            body["duration"] = json!(whole_seconds(self.id(), duration)?);
+        }
         Ok(post("/api/v3/contents/generations/tasks", body))
     }
     fn poll(&self, task_id: &str, _endpoint: &MediaEndpoint) -> MediaHttpRequest {
@@ -888,22 +1012,7 @@ impl MediaProtocol for DanmoMake {
                 }
                 Ok(post("/api/images/generations", body))
             }
-            MediaRequest::Video(v) => {
-                let mut body = json!({ "model": v.model, "prompt": v.prompt });
-                if let Some(duration) = v.duration_sec {
-                    body["duration"] = json!(duration);
-                }
-                if !v.negative_prompt.is_empty() {
-                    body["negative_prompt"] = json!(v.negative_prompt);
-                }
-                if !v.reference_image_urls.is_empty() {
-                    body["reference_images"] = json!(v.reference_image_urls);
-                }
-                if let Some(video) = &v.reference_video_url {
-                    body["reference_video"] = json!(video);
-                }
-                Ok(post("/api/videos/generations", body))
-            }
+            MediaRequest::Video(v) => make_video(self.id(), v),
             MediaRequest::Speech(s) => {
                 let mut body = json!({
                     "model": s.model,
@@ -920,6 +1029,91 @@ impl MediaProtocol for DanmoMake {
     fn poll(&self, task_id: &str, _endpoint: &MediaEndpoint) -> MediaHttpRequest {
         get(format!("/api/tasks/{task_id}"))
     }
+}
+
+/// Make takes pixel size, frame count and asset-id references. First-frame
+/// generation is the video edit endpoint; the frame value is a Make asset id.
+fn make_video(protocol: &str, v: &VideoRequest) -> Result<MediaHttpRequest, MediaError> {
+    reject_fields(
+        protocol,
+        &[
+            (v.last_frame_image.is_some(), "last_frame"),
+            (v.generate_audio, "generate_audio"),
+        ],
+    )?;
+    check_frame_mode(protocol, v)?;
+    let mut body = json!({ "model": v.model, "prompt": v.prompt });
+    if !v.negative_prompt.trim().is_empty() {
+        body["negative_prompt"] = json!(v.negative_prompt);
+    }
+    match (v.resolution.as_deref(), v.aspect_ratio.as_deref()) {
+        (Some(resolution), Some(aspect)) => {
+            body["size"] = json!(make_size(protocol, resolution, aspect)?);
+        }
+        (None, None) => {}
+        _ => {
+            return Err(MediaError::Invalid(format!(
+                "{protocol} needs resolution and aspect_ratio together"
+            )))
+        }
+    }
+    let fps = match v.fps {
+        Some(fps) if fps.fract() == 0.0 && fps >= 1.0 => Some(fps as u64),
+        Some(fps) => {
+            return Err(MediaError::Invalid(format!(
+                "{protocol} takes a whole fps, got {fps}"
+            )))
+        }
+        None => None,
+    };
+    if let Some(fps) = fps {
+        body["fps"] = json!(fps);
+    }
+    if let Some(duration) = v.duration_sec {
+        let fps = fps.ok_or_else(|| {
+            MediaError::Invalid(format!("{protocol} needs fps to turn seconds into frames"))
+        })?;
+        // 8n+1 satisfies both the Wan (4n+1) and LTX (8n+1) frame rules.
+        let steps = ((duration * fps as f64 - 1.0) / 8.0 - 1e-9).ceil().max(1.0) as u64;
+        body["num_frames"] = json!(steps * 8 + 1);
+    }
+    if let Some(frame) = &v.first_frame_image {
+        body["source_asset_id"] = json!(frame);
+        return Ok(post("/api/videos/edits", body));
+    }
+    let references: Vec<Value> = v
+        .reference_image_urls
+        .iter()
+        .map(|id| ("image", id))
+        .chain(v.reference_video_url.iter().map(|id| ("video", id)))
+        .chain(v.reference_audio_url.iter().map(|id| ("audio", id)))
+        .map(|(kind, id)| json!({ "kind": kind, "asset_id": id }))
+        .collect();
+    if !references.is_empty() {
+        body["media_references"] = json!(references);
+    }
+    Ok(post("/api/videos/generations", body))
+}
+
+/// Sides are multiples of 64, the strictest step among Make's video families.
+fn make_size(protocol: &str, resolution: &str, aspect: &str) -> Result<String, MediaError> {
+    let (long, short) = match resolution.to_ascii_uppercase().as_str() {
+        "480P" => (832, 448),
+        "720P" => (1280, 704),
+        "1080P" => (1920, 1088),
+        _ => return Err(unsupported(protocol, "resolution")),
+    };
+    let square = match short {
+        448 => 640,
+        704 => 960,
+        _ => 1408,
+    };
+    Ok(match aspect {
+        "16:9" => format!("{long}x{short}"),
+        "9:16" => format!("{short}x{long}"),
+        "1:1" => format!("{square}x{square}"),
+        _ => return Err(unsupported(protocol, "aspect_ratio")),
+    })
 }
 
 /// Registry preloaded with the shipped protocols.
