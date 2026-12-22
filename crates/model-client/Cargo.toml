@@ -17,6 +17,7 @@ media = ["image", "video", "speech"]
 [dependencies]
 model-types = { path = "../model-types" }
 async-stream.workspace = true
+base64.workspace = true
 bytes = "1"
 futures-core.workspace = true
 futures-util.workspace = true

@@ -234,6 +234,32 @@ async fn minimax_speech_asks_for_a_url_and_reads_it() {
 }
 
 #[tokio::test]
+async fn openai_speech_returns_the_audio_body_as_a_data_url() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/speech"))
+        .and(body_partial_json(json!({ "response_format": "wav" })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(b"RIFF".to_vec(), "audio/wav"))
+        .mount(&server)
+        .await;
+    let task = client(&server, "openai_speech")
+        .create_speech(SpeechRequest {
+            model: "tts-1".into(),
+            text: "hello".into(),
+            voice: "alloy".into(),
+            format: "wav".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        task.result_url.as_deref(),
+        Some("data:audio/wav;base64,UklGRg==")
+    );
+    assert_eq!(task.status, "completed");
+}
+
+#[tokio::test]
 async fn missing_cloud_key_fails_loud() {
     let server = MockServer::start().await;
     let mut ep = endpoint("openai_image", &server);

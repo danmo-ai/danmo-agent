@@ -259,6 +259,27 @@ impl MediaClient {
         }
         let response = builder.send().await?;
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if status.is_success()
+            && kind == MediaKind::Speech
+            && (content_type.starts_with("audio/") || content_type == "application/octet-stream")
+        {
+            let audio = response.bytes().await?;
+            if audio.is_empty() {
+                return Err(MediaError::Provider(format!(
+                    "{} {} returned empty audio",
+                    self.endpoint.protocol_id, request.path
+                )));
+            }
+            return Ok(inline_audio(&content_type, &audio));
+        }
         let raw: Value = response.json().await.unwrap_or_else(|_| json!({}));
         if !status.is_success() {
             return Err(MediaError::Provider(format!(
@@ -315,6 +336,21 @@ fn parse_task(raw: &Value, kind: MediaKind) -> MediaTask {
         kind,
         result_url,
         raw: raw.clone(),
+    }
+}
+
+/// Speech APIs such as OpenAI's reply with the audio itself, so the result is a
+/// `data:` URL and `raw` only describes it.
+fn inline_audio(content_type: &str, audio: &[u8]) -> MediaTask {
+    MediaTask {
+        id: String::new(),
+        status: "completed".to_string(),
+        kind: MediaKind::Speech,
+        result_url: Some(format!(
+            "data:{content_type};base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, audio)
+        )),
+        raw: json!({ "content_type": content_type, "bytes": audio.len() }),
     }
 }
 
@@ -947,11 +983,14 @@ impl MediaProtocol for OpenAISpeech {
         let MediaRequest::Speech(s) = request else {
             return Err(unsupported(self.id(), "speech only"));
         };
-        let body = json!({
+        let mut body = json!({
             "model": s.model,
             "input": s.text,
             "voice": if s.voice.is_empty() { "alloy" } else { s.voice.as_str() },
         });
+        if !s.format.is_empty() {
+            body["response_format"] = json!(s.format);
+        }
         Ok(post("/audio/speech", body))
     }
     fn poll(&self, task_id: &str, _endpoint: &MediaEndpoint) -> MediaHttpRequest {
