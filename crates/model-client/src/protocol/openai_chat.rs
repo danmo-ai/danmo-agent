@@ -55,7 +55,7 @@ impl ProtocolCodec for Codec {
         }
         if let Some(choice) = &request.tool_choice {
             body.insert("tool_choice".into(), encode_tool_choice(choice));
-        } else {
+        } else if !request.tools.is_empty() {
             body.insert("tool_choice".into(), json!("auto"));
         }
         insert_number(&mut body, "temperature", request.temperature);

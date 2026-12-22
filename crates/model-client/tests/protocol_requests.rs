@@ -329,3 +329,51 @@ async fn gemini_uses_json_schema_tool_declarations() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn tool_choice_is_sent_only_with_tools() {
+    for (protocol, endpoint, response) in [
+        ("chat-completions", "/v1/chat/completions", chat_response()),
+        (
+            "responses",
+            "/v1/responses",
+            json!({"id":"r","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .mount(&server)
+            .await;
+        let client = model_client::LlmClient::builder(resolved(
+            &server, "openai", "gpt-test", protocol, None,
+        ))
+        .build()
+        .unwrap();
+        let plain = ChatRequest {
+            messages: vec![Message::user("hi")],
+            ..Default::default()
+        };
+        client.chat(plain.clone()).await.unwrap();
+        client
+            .chat(ChatRequest {
+                tools: vec![Tool {
+                    name: "look".into(),
+                    description: None,
+                    parameters: json!({"type":"object"}),
+                }],
+                ..plain
+            })
+            .await
+            .unwrap();
+        let sent = server.received_requests().await.unwrap();
+        let body = |index: usize| sent[index].body_json::<serde_json::Value>().unwrap();
+        assert!(
+            body(0).get("tool_choice").is_none(),
+            "{protocol}: {}",
+            body(0)
+        );
+        assert_eq!(body(1)["tool_choice"], "auto", "{protocol}");
+    }
+}
