@@ -70,7 +70,7 @@ impl ProtocolCodec for Codec {
         }
         if let Some(choice) = &request.tool_choice {
             body.insert("tool_choice".into(), encode_tool_choice(choice));
-        } else {
+        } else if !request.tools.is_empty() {
             body.insert("tool_choice".into(), json!("auto"));
         }
         if let Some(provider) = &resolved.metadata.model.provider {
