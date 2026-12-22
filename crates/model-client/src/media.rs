@@ -744,7 +744,7 @@ impl MediaProtocol for MiniMaxSpeech {
     }
 }
 
-/// Volcengine image (t2i only).
+/// Volcengine Seedream image: text, or reference images in the `image` field.
 pub struct VolcengineImage;
 impl MediaProtocol for VolcengineImage {
     fn id(&self) -> &'static str {
@@ -761,21 +761,21 @@ impl MediaProtocol for VolcengineImage {
         let MediaRequest::Image(i) = request else {
             return Err(unsupported(self.id(), "image only"));
         };
-        if !i.reference_image_urls.is_empty()
-            || (!i.mode.is_empty() && !i.mode.eq_ignore_ascii_case("t2i"))
-        {
-            return Err(MediaError::Invalid(format!(
-                "volcengine image only supports mode t2i (got {})",
-                i.mode
-            )));
+        if i.mode.eq_ignore_ascii_case("i2i") && i.reference_image_urls.is_empty() {
+            return Err(MediaError::Invalid(
+                "volcengine image i2i needs a reference image".into(),
+            ));
         }
-        let body = json!({
+        let mut body = json!({
             "model": i.model,
             "prompt": i.prompt,
             "size": if i.size.is_empty() { "1024x1024" } else { i.size.as_str() },
             "n": 1,
             "response_format": "url",
         });
+        if !i.reference_image_urls.is_empty() {
+            body["image"] = json!(i.reference_image_urls);
+        }
         Ok(post("/api/v3/images/generations", body))
     }
     fn poll(&self, task_id: &str, _endpoint: &MediaEndpoint) -> MediaHttpRequest {

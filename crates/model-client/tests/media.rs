@@ -44,6 +44,31 @@ async fn make_image_posts_native_generations() {
 }
 
 #[tokio::test]
+async fn volcengine_image_sends_reference_images() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v3/images/generations"))
+        .and(body_partial_json(json!({
+            "image": ["data:image/png;base64,abc"]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "url": "https://x/still.png" }]
+        })))
+        .mount(&server)
+        .await;
+    client(&server, "volcengine_image")
+        .create_image(ImageRequest {
+            model: "doubao-seedream-4-0".into(),
+            prompt: "same room at dusk".into(),
+            mode: "i2i".into(),
+            reference_image_urls: vec!["data:image/png;base64,abc".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn qwen_image_reference_uses_multimodal_generation() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
