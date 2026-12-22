@@ -385,6 +385,12 @@ fn first_url(raw: &Value) -> Option<String> {
             return Some(url.to_string());
         }
     }
+    // MiniMax speech puts a URL or hex audio in the same field.
+    if let Some(audio) = raw.pointer("/data/audio").and_then(Value::as_str) {
+        if audio.starts_with("http") {
+            return Some(audio.to_string());
+        }
+    }
     None
 }
 
@@ -702,7 +708,8 @@ impl MediaProtocol for MiniMaxImage {
     }
 }
 
-/// MiniMax speech (t2a_v2, inline audio).
+/// MiniMax speech (t2a_v2). The default reply carries the audio as inline hex,
+/// so the request asks for a download URL instead.
 pub struct MiniMaxSpeech;
 impl MediaProtocol for MiniMaxSpeech {
     fn id(&self) -> &'static str {
@@ -733,6 +740,7 @@ impl MediaProtocol for MiniMaxSpeech {
             "text": s.text,
             "voice_setting": voice_setting,
             "audio_setting": { "format": if s.format.is_empty() { "mp3" } else { s.format.as_str() }, "sample_rate": 32000 },
+            "output_format": "url",
         });
         Ok(post("/v1/t2a_v2", body))
     }

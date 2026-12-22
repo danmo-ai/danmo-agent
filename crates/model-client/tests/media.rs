@@ -209,6 +209,31 @@ async fn speech_requires_voice_for_volcengine() {
 }
 
 #[tokio::test]
+async fn minimax_speech_asks_for_a_url_and_reads_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/t2a_v2"))
+        .and(body_partial_json(json!({ "output_format": "url" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "audio": "https://x/line.mp3", "status": 2 },
+            "base_resp": { "status_code": 0, "status_msg": "success" }
+        })))
+        .mount(&server)
+        .await;
+    let task = client(&server, "minimax_speech")
+        .create_speech(SpeechRequest {
+            model: "speech-02-hd".into(),
+            text: "别走".into(),
+            voice: "female-shaonv".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.result_url.as_deref(), Some("https://x/line.mp3"));
+    assert_eq!(task.status, "completed");
+}
+
+#[tokio::test]
 async fn missing_cloud_key_fails_loud() {
     let server = MockServer::start().await;
     let mut ep = endpoint("openai_image", &server);
