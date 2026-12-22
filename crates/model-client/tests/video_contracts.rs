@@ -132,6 +132,12 @@ async fn volcengine_rejects_what_it_cannot_carry() {
         .await
         .to_string()
         .contains("fps"));
+    let mut adapters = reference_request("seedance");
+    adapters.adapters = vec!["lora".into()];
+    assert!(rejected("volcengine_video", adapters)
+        .await
+        .to_string()
+        .contains("adapters"));
     let mut fractional = reference_request("seedance");
     fractional.duration_sec = Some(4.5);
     assert!(rejected("volcengine_video", fractional)
@@ -253,6 +259,7 @@ async fn make_reference_request_uses_size_frames_and_asset_ids() {
             duration_sec: Some(5.0),
             fps: Some(24.0),
             reference_image_urls: vec!["fas_scene".into(), "fas_cast".into()],
+            adapters: vec!["ltx25-msr-lora".into()],
             resolution: Some("720P".into()),
             aspect_ratio: Some("9:16".into()),
             ..Default::default()
@@ -270,7 +277,8 @@ async fn make_reference_request_uses_size_frames_and_asset_ids() {
             "media_references": [
                 { "kind": "image", "asset_id": "fas_scene" },
                 { "kind": "image", "asset_id": "fas_cast" }
-            ]
+            ],
+            "adapters": [{ "id": "ltx25-msr-lora" }]
         })
     );
 }

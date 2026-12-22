@@ -57,6 +57,9 @@ pub struct VideoRequest {
     pub fps: Option<f64>,
     #[serde(default)]
     pub generate_audio: bool,
+    /// Adapter (LoRA) ids the host's model needs for this request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapters: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

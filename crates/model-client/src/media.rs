@@ -482,6 +482,7 @@ impl MediaProtocol for MiniMaxHailuoVideo {
             &[
                 (!v.negative_prompt.trim().is_empty(), "negative_prompt"),
                 (v.fps.is_some(), "fps"),
+                (!v.adapters.is_empty(), "adapters"),
             ],
         )?;
         check_frame_mode(self.id(), v)?;
@@ -557,6 +558,7 @@ impl MediaProtocol for AlibabaVideoSynthesis {
             &[
                 (!v.negative_prompt.trim().is_empty(), "negative_prompt"),
                 (v.fps.is_some(), "fps"),
+                (!v.adapters.is_empty(), "adapters"),
             ],
         )?;
         let mut media = Vec::new();
@@ -801,7 +803,13 @@ impl MediaProtocol for VolcengineVideo {
         let MediaRequest::Video(v) = request else {
             return Err(unsupported(self.id(), "video only"));
         };
-        reject_fields(self.id(), &[(v.fps.is_some(), "fps")])?;
+        reject_fields(
+            self.id(),
+            &[
+                (v.fps.is_some(), "fps"),
+                (!v.adapters.is_empty(), "adapters"),
+            ],
+        )?;
         check_frame_mode(self.id(), v)?;
         if v.last_frame_image.is_some() && v.first_frame_image.is_none() {
             return Err(unsupported(self.id(), "last_frame without first_frame"));
@@ -1078,8 +1086,13 @@ fn make_video(protocol: &str, v: &VideoRequest) -> Result<MediaHttpRequest, Medi
         body["num_frames"] = json!(steps * 8 + 1);
     }
     if let Some(frame) = &v.first_frame_image {
+        reject_fields(protocol, &[(!v.adapters.is_empty(), "adapters")])?;
         body["source_asset_id"] = json!(frame);
         return Ok(post("/api/videos/edits", body));
+    }
+    if !v.adapters.is_empty() {
+        let adapters: Vec<Value> = v.adapters.iter().map(|id| json!({ "id": id })).collect();
+        body["adapters"] = json!(adapters);
     }
     let references: Vec<Value> = v
         .reference_image_urls
