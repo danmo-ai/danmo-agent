@@ -42,6 +42,9 @@ pub struct ReasoningReplay {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
+    /// Local durable history reference. Providers never receive it as metadata.
+    #[serde(skip)]
+    pub entry_id: u64,
     pub role: Role,
     #[serde(default)]
     pub content: Vec<ContentPart>,
@@ -58,6 +61,7 @@ pub struct Message {
 impl Message {
     pub fn new(role: Role, content: Vec<ContentPart>) -> Self {
         Self {
+            entry_id: 0,
             role,
             content,
             tool_calls: vec![],

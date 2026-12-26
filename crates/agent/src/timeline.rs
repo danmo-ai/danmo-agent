@@ -96,9 +96,7 @@ impl EmbeddedAgent {
                         break;
                     }
                 }
-                if notifications.changed().await.is_err() {
-                    break;
-                }
+                let _=tokio::time::timeout(std::time::Duration::from_secs(1),notifications.changed()).await;
             }
         })
     }

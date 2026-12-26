@@ -42,7 +42,7 @@ pub struct CompactHistoryRequest {
     pub turn_count: usize,
     pub token_estimate: u64,
     pub retain_from_turn_id: String,
-    pub retain_skip_messages: usize,
+    pub retain_from_ordinal: u64,
     pub tool_truncate: usize,
     pub summary_model: Option<String>,
 }
@@ -52,12 +52,19 @@ impl EmbeddedAgent {
         &self,
         request: CompactHistoryRequest,
     ) -> Result<AgentCheckpoint, AgentError> {
-        self.compact_history_with(request, |_| Ok(())).await
+        let record = self.get(&request.run_id)?;
+        let base = self
+            .inner
+            .store
+            .checkpoint(&record.request.external_session_id)?;
+        self.compact_history_with(request, base.as_ref(), |_| Ok(()))
+            .await
     }
 
     pub async fn compact_history_with<F>(
         &self,
         request: CompactHistoryRequest,
+        base: Option<&AgentCheckpoint>,
         finalize: F,
     ) -> Result<AgentCheckpoint, AgentError>
     where
@@ -69,15 +76,15 @@ impl EmbeddedAgent {
             ));
         }
         let record = self.get(&request.run_id)?;
-        if record.result.is_none() {
-            return Err(AgentError::InvalidRun(
-                "session compaction requires a completed run".into(),
-            ));
-        }
         let previous = self
             .inner
             .store
             .checkpoint(&record.request.external_session_id)?;
+        if previous.as_ref() != base {
+            return Err(AgentError::CheckpointConflict(
+                record.request.external_session_id.clone(),
+            ));
+        }
         let conversation = serialize_conversation(&request.messages, request.tool_truncate);
         let prompt = match previous
             .as_ref()
@@ -115,6 +122,7 @@ impl EmbeddedAgent {
             response = preparation.provider.chat(
                 ChatRequest {
                     messages: vec![Message::user(prompt)],
+                    max_tokens:Some(self.summary_limit(&record)),
                     ..Default::default()
                 },
                 cancellation.clone(),
@@ -124,7 +132,7 @@ impl EmbeddedAgent {
                 return Err(AgentError::Provider("compaction timed out".into()));
             }
         };
-        if response.content.is_empty() {
+        if response.content.trim().is_empty() {
             return Err(AgentError::Provider(
                 "compaction returned an empty summary".into(),
             ));
@@ -156,14 +164,14 @@ impl EmbeddedAgent {
             turn_count: request.turn_count,
             token_estimate: request.token_estimate,
             retain_from_turn_id: request.retain_from_turn_id,
-            retain_skip_messages: request.retain_skip_messages,
+            retain_from_ordinal: request.retain_from_ordinal,
         };
         finalize(&mut checkpoint)?;
         let event_payload = json!({
             "filePath":format!("checkpoint_{}.json", checkpoint.turn_id),
             "turnsCompacted":request.messages.len(),
             "tokensBefore":request.token_estimate,
-            "tokensAfter":0,
+            "tokensAfter":checkpoint.summary.len().div_ceil(4)+request.todo_source.iter().skip(request.messages.len()).map(crate::policy::estimate_message_tokens).sum::<usize>(),
         });
         let committed = self.inner.store.finalize_checkpoint(
             &record.id,
@@ -194,7 +202,7 @@ fn truncate_utf8_boundary(value: &str, max: usize) -> usize {
 
 fn serialize_conversation(messages: &[AgentMessage], truncate_len: usize) -> String {
     let mut out = String::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         match message.role.as_str() {
             "user" => {
                 out.push_str("[User]: ");
@@ -203,7 +211,21 @@ fn serialize_conversation(messages: &[AgentMessage], truncate_len: usize) -> Str
             }
             "assistant" => {
                 if !message.tool_calls.is_empty() {
-                    for call in &message.tool_calls {
+                    for (slot, call) in message.tool_calls.iter().enumerate() {
+                        let completed = messages.get(index + 1 + slot).is_some_and(|result| {
+                            result.role == "tool" && result.tool_call_id == call.id
+                        });
+                        if let Some(preview) = agent_core::file_mutation_preview(
+                            message.entry_id,
+                            &call.id,
+                            &call.name,
+                            &call.arguments,
+                        )
+                        .filter(|_| completed)
+                        {
+                            out.push_str(&format!("[Assistant: {preview}]\n"));
+                            continue;
+                        }
                         let args = serde_json::to_string(&call.arguments).unwrap_or_default();
                         out.push_str(&format!(
                             "[Assistant → tool_call: {}({})]\n",
@@ -219,7 +241,14 @@ fn serialize_conversation(messages: &[AgentMessage], truncate_len: usize) -> Str
             "tool" => {
                 let content = if truncate_len > 0 && message.content.len() > truncate_len {
                     let cut = truncate_utf8_boundary(&message.content, truncate_len);
-                    format!("{}...(truncated)", &message.content[..cut])
+                    let mut preview = format!("{}...(truncated)", &message.content[..cut]);
+                    if !message.tool_call_id.is_empty() {
+                        preview.push_str(&format!(
+                            " [Recall via recall_tool_result {}]",
+                            json!({"call_id":message.tool_call_id,"offset":0})
+                        ));
+                    }
+                    preview
                 } else {
                     message.content.clone()
                 };
@@ -370,6 +399,35 @@ pub fn format_file_changes(changes: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_serialization_keeps_file_receipt_and_recall_reference() {
+        let arguments = json!({"path":"src/main.rs","patch":"large diff".repeat(1000)});
+        let history = vec![
+            AgentMessage {
+                entry_id: 42,
+                role: "assistant".into(),
+                tool_calls: vec![agent_core::AgentToolCall {
+                    id: "patch-1".into(),
+                    name: "apply_patch".into(),
+                    arguments: arguments.clone(),
+                }],
+                ..Default::default()
+            },
+            AgentMessage {
+                role: "tool".into(),
+                name: "apply_patch".into(),
+                tool_call_id: "patch-1".into(),
+                content: "Patched src/main.rs".into(),
+                ..Default::default()
+            },
+        ];
+        let prompt = serialize_conversation(&history, 4096);
+        assert!(prompt.contains(r#""entry_id":42"#) && prompt.contains("Patched src/main.rs"));
+        assert!(!prompt.contains("large diff"));
+        assert!(serialize_conversation(&history[..1], 4096).contains("large diff"));
+        assert_eq!(history[0].tool_calls[0].arguments, arguments);
+    }
 
     #[test]
     fn serialize_shape_and_truncates_utf8() {

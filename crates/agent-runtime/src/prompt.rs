@@ -132,7 +132,7 @@ Allowed tools in this mode:
 - Explore: read_file, grep, glob, read_image
 - Research: web_search, web_fetch, search_kb, list_kb_docs, get_kb_doc
 - Clarify: ask_user
-- Read: read_skill, memory_read, table_get, table_query, table_list, recall_tool_result
+- Read: read_skill, memory_read, table_get, table_query, table_list, recall_tool_result, recall_history
 - Publish plan: create_plan, update_plan
 - Delegate read-only: delegate_agent (sub-agents inherit PLAN MODE)
 

@@ -19,15 +19,16 @@ pub struct AgentCheckpoint {
     pub token_estimate: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub retain_from_turn_id: String,
-    #[serde(skip_serializing_if = "is_zero_usize")]
-    pub retain_skip_messages: usize,
+    /// Inclusive source model ordinal. Zero retains the entire anchor turn.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub retain_from_ordinal: u64,
 }
 
 fn is_zero_i64(value: &i64) -> bool {
     *value == 0
 }
 
-fn is_zero_usize(value: &usize) -> bool {
+fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
@@ -136,6 +137,8 @@ pub struct AgentToolResultRecall {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelHistoryEntry {
+    #[serde(default)]
+    pub entry_id: u64,
     pub run_id: String,
     pub ordinal: u64,
     #[serde(rename = "type")]

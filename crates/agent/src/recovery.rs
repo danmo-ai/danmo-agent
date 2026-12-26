@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use agent_core::RunRecord;
 use agent_store::{SqliteRunStore, StoreError};
@@ -46,10 +46,19 @@ fn close_open_tool_calls(store: &SqliteRunStore, run_id: &str) -> Result<Vec<Str
     if open.is_empty() {
         return Ok(Vec::new());
     }
-    let mut settled = uncommitted_settled_results(store.settled_tool_results(run_id)?, &entries);
+    let mut receipts = store.open_operations(run_id)?;
     let mut expired = Vec::new();
     for call in open {
-        let outcome = settled.get_mut(&call.call_id).and_then(VecDeque::pop_front);
+        let operation = receipts
+            .iter()
+            .position(|op| {
+                op["call_id"] == call.call_id && (call.name.is_empty() || op["name"] == call.name)
+            })
+            .map(|i| receipts.remove(i));
+        let outcome = operation
+            .as_ref()
+            .and_then(|op| op.get("receipt"))
+            .filter(|v| !v.is_null());
         let (output, mut presentation) = match outcome {
             Some(outcome) => {
                 let output = outcome["output"].as_str().unwrap_or_default().to_string();
@@ -78,43 +87,16 @@ fn close_open_tool_calls(store: &SqliteRunStore, run_id: &str) -> Result<Vec<Str
         } else {
             &call.name
         };
-        store.append_visible_model(
-            run_id,
-            "tool_result",
-            &json!({"call_id":call.call_id,"name":name,"output":output,"presentation":presentation}),
-        )?;
+        let mut result =
+            json!({"call_id":call.call_id,"name":name,"output":output,"presentation":presentation});
+        for key in ["mediaRef", "outputRef"] {
+            if let Some(value) = outcome.and_then(|r| r.get(key)) {
+                result[key] = value.clone();
+            }
+        }
+        store.append_visible_model(run_id, "tool_result", &result)?;
     }
     Ok(expired)
-}
-
-/// Settled outcomes per call id that have no committed tool_result yet.
-/// A call id can repeat across assistants, so committed results consume the
-/// oldest settled entries first.
-fn uncommitted_settled_results(
-    settled: Vec<Value>,
-    entries: &[Value],
-) -> BTreeMap<String, VecDeque<Value>> {
-    let mut committed: BTreeMap<&str, usize> = BTreeMap::new();
-    for entry in entries
-        .iter()
-        .filter(|entry| entry["type"] == "tool_result")
-    {
-        if let Some(id) = entry["data"]["call_id"].as_str() {
-            *committed.entry(id).or_default() += 1;
-        }
-    }
-    let mut out: BTreeMap<String, VecDeque<Value>> = BTreeMap::new();
-    for outcome in settled {
-        let Some(id) = outcome["call_id"].as_str().filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        if let Some(skip) = committed.get_mut(id).filter(|skip| **skip > 0) {
-            *skip -= 1;
-            continue;
-        }
-        out.entry(id.to_string()).or_default().push_back(outcome);
-    }
-    out
 }
 
 /// Records `delegate.completed` on the parent for every delegation whose
@@ -127,14 +109,18 @@ pub(crate) fn settle_finished_delegations(
     let completed: BTreeSet<&str> = events
         .iter()
         .filter(|event| event.kind == "delegate.completed")
-        .filter_map(|event| event.payload["callId"].as_str())
+        .filter_map(|event| event.payload["childTurnId"].as_str())
         .collect();
     for started in events
         .iter()
         .filter(|event| event.kind == "delegate.started")
     {
         let call_id = started.payload["callId"].as_str().unwrap_or_default();
-        if call_id.is_empty() || completed.contains(call_id) {
+        if call_id.is_empty()
+            || started.payload["childTurnId"]
+                .as_str()
+                .is_some_and(|id| completed.contains(id))
+        {
             continue;
         }
         let child_turn_id = started.payload["childTurnId"].as_str().unwrap_or_default();
@@ -167,6 +153,9 @@ pub(crate) fn parent_run_id(
     store: &SqliteRunStore,
     record: &RunRecord,
 ) -> Result<Option<String>, StoreError> {
+    if !record.request.parent_run_id.is_empty() {
+        return Ok(Some(record.request.parent_run_id.clone()));
+    }
     match record.request.turn_path.iter().rev().nth(1) {
         Some(frame) => store.run_id_for_turn(&frame.turn_id),
         None => Ok(None),
@@ -215,6 +204,37 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn audit_live_owner_cannot_be_replaced() {
+        let store = store_with(&[]);
+        store.claim_run("run-1", "A", u64::MAX / 2).unwrap();
+        assert!(store.claim_run("run-1", "B", u64::MAX / 2).is_err());
+    }
+
+    #[test]
+    fn audit_reused_id_keeps_second_settlement() {
+        let store = store_with(&[
+            ("user", json!({"content":"go"})),
+            (
+                "assistant",
+                json!({"tool_calls":[{"id":"x","name":"read_file","arguments":{"path":"a"}}]}),
+            ),
+            (
+                "tool_result",
+                json!({"call_id":"x","name":"read_file","output":"denied"}),
+            ),
+            (
+                "assistant",
+                json!({"tool_calls":[{"id":"x","name":"read_file","arguments":{"path":"b"}}]}),
+            ),
+        ]);
+        store
+            .settle_tool_result("run-1", "x", "read_file", "second", "")
+            .unwrap();
+        repair_interrupted_run(&store, "run-1").unwrap();
+        assert_eq!(results(&store)[1].1, "second");
     }
 
     #[test]

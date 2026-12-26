@@ -8,18 +8,26 @@ pub fn history_to_messages(history: &[AgentMessage]) -> Vec<Message> {
 }
 
 pub fn model_history_to_messages(entries: &[ModelHistoryEntry]) -> Vec<AgentMessage> {
+    indexed_model_history(entries)
+        .map(|(_, message)| message)
+        .collect()
+}
+
+/// Preserve source ordinals across orphan removal and tool-result reordering.
+pub fn indexed_model_history(
+    entries: &[ModelHistoryEntry],
+) -> impl Iterator<Item = (u64, AgentMessage)> {
     let values: Vec<serde_json::Value> = entries
         .iter()
-        .map(|entry| serde_json::json!({"type": entry.kind, "data": entry.data}))
+        .map(|entry| serde_json::json!({"type": entry.kind, "data": entry.data,"ordinal":entry.ordinal,"entry_id":entry.entry_id}))
         .collect();
     let trimmed = agent_runtime::turnlog::trimmed_turn_entries(&values);
-    let mut messages = Vec::with_capacity(trimmed.len());
-    for entry in trimmed {
+    trimmed.into_iter().filter_map(|entry| {
         let typ = entry["type"].as_str().unwrap_or_default();
         let data = &entry["data"];
         let content = data["content"].as_str().unwrap_or_default().to_string();
-        match typ {
-            "user" => messages.push(AgentMessage {
+        let mut message = match typ {
+            "user" => AgentMessage {
                 role: "user".into(),
                 content,
                 attachments: data
@@ -31,52 +39,15 @@ pub fn model_history_to_messages(entries: &[ModelHistoryEntry]) -> Vec<AgentMess
                     .flatten()
                     .unwrap_or_default(),
                 ..Default::default()
-            }),
-            "assistant" => messages.push(AgentMessage {
-                role: "assistant".into(),
-                content,
-                reasoning: data["reasoning_content"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .into(),
-                reasoning_signature: data["reasoning_signature"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .into(),
-                redacted_reasoning: data["reasoning_redacted"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .into(),
-                tool_calls: data["tool_calls"]
-                    .as_array()
-                    .map(|calls| {
-                        calls
-                            .iter()
-                            .map(|call| {
-                                let arguments = call
-                                    .get("arguments")
-                                    .filter(|value| value.is_object())
-                                    .or_else(|| call.get("input").filter(|value| value.is_object()))
-                                    .cloned()
-                                    .unwrap_or(serde_json::Value::Null);
-                                agent_core::AgentToolCall {
-                                    id: call["id"].as_str().unwrap_or_default().into(),
-                                    name: call["name"].as_str().unwrap_or_default().into(),
-                                    arguments,
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                ..Default::default()
-            }),
+            },
+            "assistant" => assistant_entry(data),
             "tool_call" => {
                 let arguments = data
                     .get("input")
                     .filter(|value| value.is_object())
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-                messages.push(AgentMessage {
+                AgentMessage {
                     role: "assistant".into(),
                     tool_calls: vec![agent_core::AgentToolCall {
                         id: data["call_id"].as_str().unwrap_or_default().into(),
@@ -84,19 +55,24 @@ pub fn model_history_to_messages(entries: &[ModelHistoryEntry]) -> Vec<AgentMess
                         arguments,
                     }],
                     ..Default::default()
-                });
+                }
             }
-            "tool_result" => messages.push(AgentMessage {
+            "tool_result" => AgentMessage {
                 role: "tool".into(),
+                media: serde_json::from_value(data["media"].clone()).unwrap_or_default(),
                 content: data["output"].as_str().unwrap_or_default().into(),
                 name: data["name"].as_str().unwrap_or_default().into(),
                 tool_call_id: data["call_id"].as_str().unwrap_or_default().into(),
                 ..Default::default()
-            }),
-            _ => {}
-        }
-    }
-    messages
+            },
+            _ => return None,
+        };
+        message.entry_id = entry["entry_id"].as_u64().unwrap_or_default();
+        Some((
+            entry["ordinal"].as_u64().expect("source model ordinal"),
+            message,
+        ))
+    })
 }
 
 /// Loop-control prompts the runner injects for one turn (final-step reminder,
@@ -188,6 +164,7 @@ fn message_from_history(message: &AgentMessage) -> Message {
         _ => Role::User,
     };
     let mut result = Message::new(role, text_parts(&message.content));
+    result.entry_id = message.entry_id;
     if !message.attachments.is_empty() {
         result.content.extend(
             message
@@ -201,6 +178,7 @@ fn message_from_history(message: &AgentMessage) -> Message {
                 }),
         );
     }
+    result.content.extend(message.media.clone());
     result.name = nonempty(&message.name);
     result.tool_call_id = nonempty(&message.tool_call_id);
     result.tool_calls = message
@@ -228,6 +206,52 @@ fn nonempty(value: &str) -> Option<String> {
     } else {
         Some(value.into())
     }
+}
+
+fn assistant_entry(data: &serde_json::Value) -> AgentMessage {
+    let content = data["content"].as_str().unwrap_or_default().to_string();
+    AgentMessage {
+        role: "assistant".into(),
+        content,
+        reasoning: data["reasoning_content"]
+            .as_str()
+            .unwrap_or_default()
+            .into(),
+        reasoning_signature: data["reasoning_signature"]
+            .as_str()
+            .unwrap_or_default()
+            .into(),
+        redacted_reasoning: data["reasoning_redacted"]
+            .as_str()
+            .unwrap_or_default()
+            .into(),
+        tool_calls: data["tool_calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|call| {
+                        let arguments = call
+                            .get("arguments")
+                            .filter(|value| value.is_object())
+                            .or_else(|| call.get("input").filter(|value| value.is_object()))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        agent_core::AgentToolCall {
+                            id: call["id"].as_str().unwrap_or_default().into(),
+                            name: call["name"].as_str().unwrap_or_default().into(),
+                            arguments,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+pub(super) fn pending_assistant(data: &serde_json::Value) -> Message {
+    message_from_history(&assistant_entry(data))
 }
 
 #[cfg(test)]

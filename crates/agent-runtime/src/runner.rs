@@ -30,7 +30,7 @@ pub const LLM_RETRY_PROMPT_PREFIX: &str = "[System: LLM call failed — ";
 const TOOL_ERROR_HINT: &str = "\n[Analyze the error above and try a different approach.]";
 const READ_SKILL_PRUNE_MARKER: &str = "[read_skill result truncated by context compaction";
 const READ_SKILL_PRUNE_PLACEHOLDER: &str = "[read_skill result truncated by context compaction — original text omitted. Call read_skill again with the same path if you still need it.]";
-const DEFAULT_MAX_TOOL_OUTPUT_CHARS: usize = 50_000;
+const DEFAULT_MAX_TOOL_OUTPUT_CHARS: usize = 32_768;
 
 /// Explicit approvals remembered for the lifetime of an embedded agent.
 ///
@@ -128,9 +128,9 @@ impl Default for RunConfig {
             permission_mode: "interactive".into(),
             session_grants: SessionGrants::default(),
             compaction_enabled: false,
-            compaction_trigger_ratio: 0.85,
-            compaction_low_water_ratio: 0.5,
-            tool_truncate_chars: 8192,
+            compaction_trigger_ratio: 0.80,
+            compaction_low_water_ratio: 0.50,
+            tool_truncate_chars: 4096,
             keep_recent_tool_steps: 3,
             context_window: 128_000,
             max_output_tokens: 8192,
@@ -196,6 +196,8 @@ pub struct RunReport {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
+    #[error("execution parked")]
+    Parked,
     #[error("context canceled")]
     Cancelled,
     #[error("{0}")]
@@ -417,9 +419,24 @@ pub trait EventSink: Send + Sync {
         Ok(())
     }
 }
+pub enum SummaryUpdate {
+    Skipped,
+    Failed,
+    Applied(Vec<Message>),
+}
+
 /// Model history is write-ahead: a failed append aborts the step before any
 /// tool side effect so recovery never runs into calls it cannot see.
+#[async_trait]
 pub trait TurnLog: Send + Sync {
+    async fn summarize(
+        &self,
+        _context: &TurnContext,
+        _emergency: bool,
+        _pressure: u64,
+    ) -> Result<SummaryUpdate, RunError> {
+        Ok(SummaryUpdate::Skipped)
+    }
     /// Appends a model-only fact. Internal prompts and retries use this path.
     fn append(&self, typ: &str, data: Value) -> Result<(), RunError>;
     /// Appends a model fact that is also the canonical source for its UI projection.
@@ -429,8 +446,52 @@ pub trait TurnLog: Send + Sync {
         typ: &str,
         data: Value,
         _presentation: Option<Value>,
+    ) -> Result<u64, RunError> {
+        self.append(typ, data).map(|()| 0)
+    }
+    fn append_result(
+        &self,
+        _slot: usize,
+        data: Value,
+        presentation: Value,
     ) -> Result<(), RunError> {
-        self.append(typ, data)
+        self.append_visible("tool_result", data, Some(presentation))
+            .map(|_| ())
+    }
+    fn gate(
+        &self,
+        _slot: usize,
+        _kind: &str,
+        _payload: Value,
+        _timeout: Option<Duration>,
+    ) -> Result<Option<Value>, RunError> {
+        Ok(None)
+    }
+    fn pending_batch(&self) -> Result<Option<Message>, RunError> {
+        Ok(None)
+    }
+    fn consume_inbox(&self) -> Result<Vec<Message>, RunError> {
+        Ok(Vec::new())
+    }
+    fn generation(&self, _request: &ChatRequest, _estimate: u64) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn boundary(&self) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn intent(&self, _slot: usize, _call: &ToolCall) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn object(&self, _data: &[u8]) -> Result<Option<String>, RunError> {
+        Ok(None)
+    }
+    fn receipt(&self, data: Value) -> Result<(), RunError> {
+        self.settle(
+            data["call_id"].as_str().unwrap_or_default(),
+            data["name"].as_str().unwrap_or_default(),
+            data["output"].as_str().unwrap_or_default(),
+            data["error"].as_str().unwrap_or_default(),
+        )
     }
     /// Durably records a finished tool before its in-order commit so a crash
     /// mid-batch can replay the real outcome instead of reporting it as lost.
@@ -528,25 +589,109 @@ impl TurnRunner {
                 );
             }
         }
+        let schema_tokens = (serde_json::to_vec(&tools)
+            .map_err(|e| RunError::Persistence(e.to_string()))?
+            .len() as u64)
+            .div_ceil(4);
+        let overhead = schema_tokens
+            + estimate_turn_tokens(&append_call_time_context(
+                Vec::new(),
+                &context.turn_context,
+                context.plan_mode,
+            ));
+        let mut limits = context.profile.clone();
+        if let Some(max) = context.generation.max_output_tokens {
+            limits.max_output_tokens = max;
+        }
         let mut final_report = None;
         let mut max_prompt_tokens = 0;
-        let mut last_actual_tokens = 0;
+        let mut last_actual_tokens = 0_u64;
         let mut est_sent_tokens = 0;
+        if config.compaction_enabled {
+            cap_replayed_batches(&mut context.messages, &config, &limits);
+        }
+        let mut summary_failures = 0;
         let mut failures = 0;
         let mut doom = DoomState::default();
 
+        if let Some(assistant) = self.log.pending_batch()? {
+            self.log.boundary()?;
+            let pending = assistant.tool_calls.clone();
+            context.messages.push(assistant);
+            let (results, doom_summary) = self
+                .run_tool_batch(&context, &config, pending, &mut doom, cancellation.clone())
+                .await?;
+            if let Some(reason) = doom_summary {
+                return Err(RunError::Tool(reason));
+            }
+            context.messages.extend(results);
+            let messages = std::mem::take(&mut context.messages);
+            context.messages = self.apply_soft_steers(&context, messages)?;
+        }
         for step in 1..=max_steps {
             if cancellation.is_cancelled() {
                 return Err(RunError::Cancelled);
             }
+            self.log.boundary()?;
             if config.compaction_enabled {
                 context.messages = compact_messages(
                     context.messages,
                     &config,
                     last_actual_tokens,
                     est_sent_tokens,
-                    &context.profile,
+                    &limits,
+                    overhead,
                 );
+                let pressure = context_pressure(
+                    &context.messages,
+                    last_actual_tokens,
+                    est_sent_tokens,
+                    overhead,
+                );
+                let high = high_water_tokens(&config, &limits);
+                if high > 0 && pressure >= high && summary_failures < 2 {
+                    let (window, out) = model_context_limits(&config, &limits);
+                    let emergency = pressure >= window.saturating_sub(out) * 92 / 100;
+                    let updated = tokio::select! {
+                        _=cancellation.cancelled()=>return Err(RunError::Cancelled),
+                        result=self.log.summarize(&context,emergency,pressure)=>result?,
+                    };
+                    match updated {
+                        SummaryUpdate::Applied(mut messages) => {
+                            cap_replayed_batches(&mut messages, &config, &limits);
+                            let messages =
+                                compact_messages(messages, &config, 0, 0, &limits, overhead);
+                            let after = estimate_turn_tokens(&messages) + overhead;
+                            context.messages = messages;
+                            last_actual_tokens = 0;
+                            est_sent_tokens = 0;
+                            summary_failures = if after >= pressure * 95 / 100 {
+                                summary_failures + 1
+                            } else {
+                                0
+                            };
+                            self.log.boundary()?;
+                        }
+                        SummaryUpdate::Failed => summary_failures += 1,
+                        SummaryUpdate::Skipped => {}
+                    }
+                } else if pressure < high {
+                    summary_failures = 0;
+                }
+                let (window, out) = model_context_limits(&config, &limits);
+                let available = window.saturating_sub(out);
+                if available > 0
+                    && context_pressure(
+                        &context.messages,
+                        last_actual_tokens,
+                        est_sent_tokens,
+                        overhead,
+                    ) >= available * 92 / 100
+                {
+                    let budget = light_target(&config, available, overhead);
+                    context.messages =
+                        snip_head(context.messages, budget, config.keep_recent_tool_steps);
+                }
             }
             let last_step = step == max_steps;
             if last_step {
@@ -556,12 +701,12 @@ impl TurnRunner {
             }
             est_sent_tokens = estimate_turn_tokens(&context.messages);
             tracing::debug!(step, est_tokens = est_sent_tokens, "step started");
-            self.stream.publish(
+            self.stream.publish_checked(
                 &context.session_id,
                 &context.turn_id,
                 "step.started",
                 json!({"step":step}),
-            );
+            )?;
             let mut request = ChatRequest {
                 messages: append_call_time_context(
                     context.messages.clone(),
@@ -584,6 +729,8 @@ impl TurnRunner {
             request.stop = context.generation.stop.clone();
             request.reasoning = context.generation.reasoning.clone();
             let started = std::time::Instant::now();
+            let projected = fit_request(&mut request, &config, &context.profile, schema_tokens)?;
+            self.log.generation(&request, projected)?;
             let chat = self.provider.chat(request, cancellation.clone());
             let response = match config.llm_call_timeout {
                 Some(limit) => match tokio::time::timeout(limit, chat).await {
@@ -616,8 +763,25 @@ impl TurnRunner {
                     );
                     let overflow_unfixable = kind == LlmErrorKind::ContextOverflow && {
                         let before = messages_byte_size(&context.messages);
-                        context.messages =
-                            force_compact_messages(std::mem::take(&mut context.messages), &config);
+                        let summary = if config.compaction_enabled && summary_failures < 2 {
+                            tokio::select! {
+                                _=cancellation.cancelled()=>return Err(RunError::Cancelled),
+                                result=self.log.summarize(&context,true,est_sent_tokens)=>result?,
+                            }
+                        } else {
+                            SummaryUpdate::Skipped
+                        };
+                        context.messages = match summary {
+                            SummaryUpdate::Applied(mut messages) => {
+                                cap_replayed_batches(&mut messages, &config, &limits);
+                                compact_messages(messages, &config, 0, 0, &limits, overhead)
+                            }
+                            _ => force_compact_messages(
+                                std::mem::take(&mut context.messages),
+                                &config,
+                            ),
+                        };
+                        last_actual_tokens = 0;
                         messages_byte_size(&context.messages) >= before
                     };
                     if kind == LlmErrorKind::Fatal
@@ -752,9 +916,11 @@ impl TurnRunner {
                 signature: response.reasoning_signature.clone(),
                 redacted: response.redacted_reasoning.clone(),
             });
-            context.messages.push(assistant.clone());
-            self.log
-                .append_visible("assistant", assistant_log(&assistant), None)?;
+            assistant.entry_id =
+                self.log
+                    .append_visible("assistant", assistant_log(&assistant), None)?;
+            context.messages.push(assistant);
+            self.log.boundary()?;
             let (results, doom_summary) = self
                 .run_tool_batch(
                     &context,
@@ -829,15 +995,30 @@ impl TurnRunner {
         context: &TurnContext,
         mut messages: Vec<Message>,
     ) -> Result<Vec<Message>, RunError> {
+        messages.extend(self.log.consume_inbox()?);
         let Some(steers) = &context.steers else {
             return Ok(messages);
         };
         for message in steers.claim() {
             let content = message.text_content();
             let attachments = user_message_attachments(&message);
+            let mut data = json!({"content":content});
+            if !attachments.is_empty() {
+                data["attachments"] = Value::Array(
+                    message
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Image {
+                                image: model_types::ImageSource::Base64 { data, media_type },
+                            } => Some(json!({"type":"image","mimeType":media_type,"data":data})),
+                            _ => None,
+                        })
+                        .collect(),
+                );
+            }
             messages.push(message);
-            self.log
-                .append_visible("user", json!({"content":content}), None)?;
+            self.log.append_visible("user", data, None)?;
             let mut payload = json!({"content":content});
             if !attachments.is_empty() {
                 payload["attachments"] = Value::Array(attachments);
@@ -870,6 +1051,7 @@ impl TurnRunner {
                 return Err(RunError::Cancelled);
             }
             let mut slot = ToolSlot::new(call.clone());
+            slot.ordinal = slots.len();
             if let Some(handler) = self.registry.get(&call.name) {
                 slot.describe = handler.describe(&call.arguments);
                 slot.handler = Some(handler.clone());
@@ -986,113 +1168,136 @@ impl TurnRunner {
                         } else {
                             vec!["once"]
                         };
-                        let id = match approval.create_approval(&call.name, &description).await {
-                            Ok(id) => id,
-                            Err(error) => {
+                        let gate = json!({"callId":call.id,"tool":call.name,"arguments":call.arguments,"description":description,"reason":reason,"domain":domain,"scopeOptions":scope_options});
+                        if let Some(decision) = self.log.gate(
+                            slot.ordinal,
+                            "approval",
+                            gate,
+                            config.approval_timeout,
+                        )? {
+                            if decision["approved"] != true {
+                                slot.finish_error("approval rejected".into(),"Approval rejected or expired. Do not repeat the same operation.".into());
+                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                continue;
+                            }
+                            approved_via_gate = true;
+                            approved_scope =
+                                decision["scope"].as_str().unwrap_or("once").to_string();
+                            if approved_scope == "session" {
+                                if let Some(key) = grant_key {
+                                    config.session_grants.grant(&context.session_id, key);
+                                }
+                            }
+                        } else {
+                            let id = match approval.create_approval(&call.name, &description).await
+                            {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    slot.content = format!(
+                                        "approval could not be persisted: {error}{TOOL_ERROR_HINT}"
+                                    );
+                                    slot.err_label = "approval persist failed".into();
+                                    slot.done = true;
+                                    slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                    continue;
+                                }
+                            };
+                            let mut payload = json!({
+                                "approvalId": id,
+                                "callId": call.id,
+                                "tool": call.name,
+                                "description": description,
+                                "reason": reason,
+                                "scopeOptions": scope_options,
+                            });
+                            if !domain.is_empty() {
+                                payload["domain"] = json!(domain);
+                            }
+                            if let Err(error) = self.stream.publish_checked(
+                                &context.session_id,
+                                &context.turn_id,
+                                "permission.ask",
+                                payload,
+                            ) {
+                                approval.abandon_approval(&id);
                                 slot.content = format!(
-                                    "approval could not be persisted: {error}{TOOL_ERROR_HINT}"
-                                );
-                                slot.err_label = "approval persist failed".into();
+                                "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
+                            );
+                                slot.err_label = "approval event persist failed".into();
                                 slot.done = true;
                                 slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
                                 continue;
                             }
-                        };
-                        let mut payload = json!({
-                            "approvalId": id,
-                            "callId": call.id,
-                            "tool": call.name,
-                            "description": description,
-                            "reason": reason,
-                            "scopeOptions": scope_options,
-                        });
-                        if !domain.is_empty() {
-                            payload["domain"] = json!(domain);
-                        }
-                        if let Err(error) = self.stream.publish_checked(
-                            &context.session_id,
-                            &context.turn_id,
-                            "permission.ask",
-                            payload,
-                        ) {
-                            approval.abandon_approval(&id);
-                            slot.content = format!(
-                                "permission ask could not be persisted: {error}{TOOL_ERROR_HINT}"
-                            );
-                            slot.err_label = "approval event persist failed".into();
-                            slot.done = true;
-                            slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                            continue;
-                        }
-                        let wait = approval.wait_approval_outcome(&id, cancellation.clone());
-                        let waited = match config.approval_timeout {
-                            Some(limit) => tokio::time::timeout(limit, wait).await.ok(),
-                            None => Some(wait.await),
-                        };
-                        match waited {
-                            None => {
-                                approval.abandon_approval(&id);
-                                self.stream.publish(
+                            let wait = approval.wait_approval_outcome(&id, cancellation.clone());
+                            let waited = match config.approval_timeout {
+                                Some(limit) => tokio::time::timeout(limit, wait).await.ok(),
+                                None => Some(wait.await),
+                            };
+                            match waited {
+                                None => {
+                                    approval.abandon_approval(&id);
+                                    self.stream.publish(
                                     &context.session_id,
                                     &context.turn_id,
                                     "permission.decided",
                                     json!({"approvalId":id,"approved":false,"scope":"once","reason":"timeout"}),
                                 );
-                                slot.content =
+                                    slot.content =
                                     "Approval timed out without a decision; the tool was not run."
                                         .into();
-                                slot.content.push_str(TOOL_ERROR_HINT);
-                                slot.err_label = "approval timeout".into();
-                                slot.done = true;
-                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                continue;
-                            }
-                            Some(Ok(outcome)) if outcome.approved => {
-                                approved_via_gate = true;
-                                approved_scope = if outcome.scope.is_empty() {
-                                    "once".into()
-                                } else {
-                                    outcome.scope
-                                };
-                                if approved_scope == "session" {
-                                    if let Some(key) = grant_key {
-                                        config.session_grants.grant(&context.session_id, key);
-                                    }
-                                }
-                            }
-                            Some(Ok(_)) => {
-                                slot.content = "User rejected this tool call. Do not retry the same command; choose a safer alternative or ask the user.".into();
-                                slot.content.push_str(TOOL_ERROR_HINT);
-                                slot.err_label = "approval rejected".into();
-                                slot.done = true;
-                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                continue;
-                            }
-                            Some(Err(error)) => {
-                                if cancellation.is_cancelled()
-                                    || matches!(error, RunError::Cancelled)
-                                {
-                                    approval.abandon_approval(&id);
-                                    slot.content = "cancelled".into();
-                                    slot.err_label = "cancelled".into();
+                                    slot.content.push_str(TOOL_ERROR_HINT);
+                                    slot.err_label = "approval timeout".into();
                                     slot.done = true;
                                     slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                    return Err(self
-                                        .abort_batch(
-                                            context,
-                                            &all_calls,
-                                            slots,
-                                            RunError::Cancelled,
-                                        )
-                                        .await);
+                                    continue;
                                 }
-                                approval.abandon_approval(&id);
-                                slot.content =
-                                    format!("approval wait failed: {error}{TOOL_ERROR_HINT}");
-                                slot.err_label = "approval wait failed".into();
-                                slot.done = true;
-                                slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
-                                continue;
+                                Some(Ok(outcome)) if outcome.approved => {
+                                    approved_via_gate = true;
+                                    approved_scope = if outcome.scope.is_empty() {
+                                        "once".into()
+                                    } else {
+                                        outcome.scope
+                                    };
+                                    if approved_scope == "session" {
+                                        if let Some(key) = grant_key {
+                                            config.session_grants.grant(&context.session_id, key);
+                                        }
+                                    }
+                                }
+                                Some(Ok(_)) => {
+                                    slot.content = "User rejected this tool call. Do not retry the same command; choose a safer alternative or ask the user.".into();
+                                    slot.content.push_str(TOOL_ERROR_HINT);
+                                    slot.err_label = "approval rejected".into();
+                                    slot.done = true;
+                                    slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                    continue;
+                                }
+                                Some(Err(error)) => {
+                                    if cancellation.is_cancelled()
+                                        || matches!(error, RunError::Cancelled)
+                                    {
+                                        approval.abandon_approval(&id);
+                                        slot.content = "cancelled".into();
+                                        slot.err_label = "cancelled".into();
+                                        slot.done = true;
+                                        slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                        return Err(self
+                                            .abort_batch(
+                                                context,
+                                                &all_calls,
+                                                slots,
+                                                RunError::Cancelled,
+                                            )
+                                            .await);
+                                    }
+                                    approval.abandon_approval(&id);
+                                    slot.content =
+                                        format!("approval wait failed: {error}{TOOL_ERROR_HINT}");
+                                    slot.err_label = "approval wait failed".into();
+                                    slot.done = true;
+                                    slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                                    continue;
+                                }
                             }
                         }
                     } else {
@@ -1123,6 +1328,32 @@ impl TurnRunner {
                         } else {
                             approved_scope
                         };
+                    }
+                }
+                if call.name == "ask_user"
+                    && call.arguments["question"]
+                        .as_str()
+                        .is_some_and(|q| !q.is_empty())
+                {
+                    let input = &call.arguments;
+                    let mut payload = json!({"callId":call.id,"question":input["question"],"arguments":input,"description":slot.describe});
+                    for (src, dst) in [
+                        ("options", "options"),
+                        ("defaultOption", "defaultOption"),
+                        ("form_fields", "formFields"),
+                    ] {
+                        if let Some(value) = input.get(src) {
+                            payload[dst] = value.clone();
+                        }
+                    }
+                    if let Some(decision) = self.log.gate(slot.ordinal, "input", payload, None)? {
+                        slot.set_result(ToolResult {
+                            content: decision["answer"].as_str().unwrap_or_default().into(),
+                            ..Default::default()
+                        });
+                        slot.exec = false;
+                        slots.push(Arc::new(tokio::sync::Mutex::new(slot)));
+                        continue;
                     }
                 }
                 slot.args = call.arguments.clone();
@@ -1169,11 +1400,32 @@ impl TurnRunner {
                 return Err(self.abort_batch(context, &all_calls, slots, error).await);
             }
         }
+        // Stop admitting new calls after a journal failure. Already started calls
+        // must still get a chance to persist their receipts.
+        let failed = std::sync::atomic::AtomicBool::new(false);
         let executions: Vec<_> = parallel
             .iter()
-            .map(|slot| self.execute_tool_slot(context, config, slot, cancellation.clone()))
+            .map(|slot| async {
+                use std::sync::atomic::Ordering;
+                if failed.load(Ordering::Relaxed) {
+                    return Err(RunError::Cancelled);
+                }
+                let result = self
+                    .execute_tool_slot(context, config, slot, cancellation.clone())
+                    .await;
+                if matches!(result, Err(RunError::Persistence(_))) {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                result
+            })
             .collect();
         let results = futures::future::join_all(executions).await;
+        if let Some(error) = results.iter().find_map(|r| match r {
+            Err(RunError::Persistence(msg)) => Some(msg.clone()),
+            _ => None,
+        }) {
+            return Err(RunError::Persistence(error));
+        }
         let cancelled = results
             .iter()
             .any(|result| matches!(result, Err(RunError::Cancelled)));
@@ -1182,7 +1434,10 @@ impl TurnRunner {
                 .abort_batch(context, &all_calls, slots, RunError::Cancelled)
                 .await);
         }
-        let messages = self.commit_tool_results(context, slots).await?;
+        let mut messages = self.commit_tool_results(context, slots).await?;
+        if config.compaction_enabled {
+            limit_batch(&mut messages, config, &context.profile);
+        }
         Ok((messages, doom_summary))
     }
 
@@ -1201,6 +1456,7 @@ impl TurnRunner {
         };
         let mut tool_context = context.tool_context.clone();
         tool_context.call_id = slot.call.id.clone();
+        tool_context.call_slot = slot.ordinal;
         tool_context.network_approved = slot.network_approved;
         tool_context.approved_domain = slot.approved_domain.clone();
         tool_context.approval_scope = slot.approval_scope.clone();
@@ -1218,6 +1474,10 @@ impl TurnRunner {
             call_id = %slot.call.id,
             tool = %slot.call.name
         );
+        if cancellation.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        self.log.intent(slot.ordinal, &slot.call)?;
         let execution = std::panic::AssertUnwindSafe(handler.execute(
             slot.args.clone(),
             &tool_context,
@@ -1234,41 +1494,58 @@ impl TurnRunner {
             },
             None => Some(execution.await),
         };
-        let outcome = self.finish_tool_slot(&mut slot, config, execution, timeout, &cancellation);
+        let outcome = self.finish_tool_slot(&mut slot, execution, timeout, &cancellation);
+        if outcome.is_ok() && (!waits_on_person || !slot.err_label.is_empty()) {
+            self.cap_output(
+                &mut slot,
+                config.max_tool_output_chars,
+                &context.tool_context.turn_id,
+            )?;
+        }
         let duration_ms = started.elapsed().as_millis() as u64;
         span.in_scope(|| {
             tracing::debug!(duration_ms, error = %slot.err_label, "tool finished");
         });
         if slot.done && slot.err_label != "cancelled" {
-            if let Err(error) = self.log.settle(
-                &slot.call.id,
-                &slot.call.name,
-                &slot.content,
-                &slot.err_label,
-            ) {
-                tracing::warn!(%error, call_id = %slot.call.id, "failed to settle tool result");
-            }
+            let mut data = json!({"slot":slot.ordinal,"call_id":slot.call.id,"name":slot.call.name,"output":slot.content,"error":slot.err_label});
+            slot.add_refs(&mut data);
+            self.log.receipt(data)?;
         }
         outcome
+    }
+
+    // Archive successes and failures before the durable receipt. The notice
+    // is metadata outside the byte cap and only promises an existing object.
+    fn cap_output(&self, slot: &mut ToolSlot, max: usize, turn: &str) -> Result<(), RunError> {
+        if max == 0 || slot.content.len() <= max {
+            return Ok(());
+        }
+        slot.full_output = self.log.object(slot.content.as_bytes())?;
+        slot.content = limit_tool_output(&slot.content, max);
+        if slot.full_output.is_some() {
+            let mut args = json!({"call_id":slot.call.id,"offset":0});
+            if !turn.is_empty() {
+                args["turn_id"] = json!(turn);
+            }
+            slot.content
+                .push_str(&format!("\n[Recall via recall_tool_result {args}]"));
+        }
+        if slot.err_label.is_empty() {
+            slot.result.content.clone_from(&slot.content);
+        }
+        Ok(())
     }
 
     fn finish_tool_slot(
         &self,
         slot: &mut ToolSlot,
-        config: &RunConfig,
         execution: Option<std::thread::Result<Result<ToolResult, RunError>>>,
         timeout: Option<Duration>,
         cancellation: &CancellationToken,
     ) -> Result<(), RunError> {
         let Some(execution) = execution else {
             let text = format!("tool timed out after {:?}", timeout.unwrap_or_default());
-            slot.finish_error(
-                "timeout".into(),
-                limit_tool_output(
-                    &format!("{text}{TOOL_ERROR_HINT}"),
-                    config.max_tool_output_chars,
-                ),
-            );
+            slot.finish_error("timeout".into(), format!("{text}{TOOL_ERROR_HINT}"));
             return Ok(());
         };
         let result = match execution {
@@ -1281,21 +1558,23 @@ impl TurnRunner {
                     .unwrap_or_else(|| "unknown panic".into());
                 slot.finish_error(
                     format!("panic: {message}"),
-                    limit_tool_output(
-                        &format!("tool panicked: {message}{TOOL_ERROR_HINT}"),
-                        config.max_tool_output_chars,
-                    ),
+                    format!("tool panicked: {message}{TOOL_ERROR_HINT}"),
                 );
                 return Ok(());
             }
         };
         match result {
-            Ok(mut result) => {
-                if slot.handler.as_ref().is_none_or(|handler| {
-                    handler.classification().kind != agent_core::ToolKind::Interaction
-                }) {
-                    result.content =
-                        limit_tool_output(&result.content, config.max_tool_output_chars);
+            Ok(result) => {
+                let media: Vec<_> = result
+                    .parts
+                    .iter()
+                    .filter(|part| matches!(part, ContentPart::Image { .. }))
+                    .collect();
+                if !media.is_empty() {
+                    slot.media = self.log.object(
+                        &serde_json::to_vec(&media)
+                            .map_err(|e| RunError::Persistence(e.to_string()))?,
+                    )?;
                 }
                 slot.set_result(result);
                 Ok(())
@@ -1306,13 +1585,7 @@ impl TurnRunner {
             }
             Err(error) => {
                 let text = error.to_string();
-                slot.finish_error(
-                    text.clone(),
-                    limit_tool_output(
-                        &format!("{text}{TOOL_ERROR_HINT}"),
-                        config.max_tool_output_chars,
-                    ),
-                );
+                slot.finish_error(text.clone(), format!("{text}{TOOL_ERROR_HINT}"));
                 Ok(())
             }
         }
@@ -1386,7 +1659,7 @@ impl TurnRunner {
                 }
                 self.stream
                     .publish(&context.session_id, &context.turn_id, "tool.error", payload);
-            } else if slot.exec && !slot.doom {
+            } else if (slot.exec || slot.call.name == "ask_user") && !slot.doom {
                 let mut payload = json!({
                     "callId":slot.call.id,"name":slot.call.name,"status":"completed",
                 });
@@ -1432,16 +1705,17 @@ impl TurnRunner {
                 &slot.result.parts,
             );
             message.name = Some(slot.call.name.clone());
-            let data = json!({"call_id":slot.call.id,"name":slot.call.name,"output":slot.content});
+            let mut data =
+                json!({"call_id":slot.call.id,"name":slot.call.name,"output":slot.content});
+            slot.add_refs(&mut data);
             let presentation = if !slot.err_label.is_empty() {
                 json!({"description":slot.describe,"status":"error","error":slot.err_label})
-            } else if slot.exec && !slot.doom {
+            } else if (slot.exec || slot.call.name == "ask_user") && !slot.doom {
                 json!({"description":slot.describe,"status":"completed"})
             } else {
                 json!({"description":slot.describe,"status":"error","error":truncate(&slot.content, 200)})
             };
-            self.log
-                .append_visible("tool_result", data, Some(presentation))?;
+            self.log.append_result(slot.ordinal, data, presentation)?;
             messages.push(message);
         }
         Ok(messages)
@@ -1456,6 +1730,9 @@ impl TurnRunner {
         slots: Vec<Arc<tokio::sync::Mutex<ToolSlot>>>,
         error: RunError,
     ) -> RunError {
+        if matches!(error, RunError::Persistence(_)) {
+            return error;
+        }
         let committed = match self.commit_tool_results(context, slots).await {
             Ok(committed) => committed,
             Err(persist) => return persist,
@@ -1571,6 +1848,9 @@ fn alternating_loop(patterns: &[String], threshold: usize) -> bool {
 }
 
 struct ToolSlot {
+    ordinal: usize,
+    full_output: Option<String>,
+    media: Option<String>,
     call: ToolCall,
     handler: Option<Arc<dyn ToolHandler>>,
     describe: String,
@@ -1588,6 +1868,9 @@ struct ToolSlot {
 impl ToolSlot {
     fn new(call: ToolCall) -> Self {
         Self {
+            ordinal: 0,
+            full_output: None,
+            media: None,
             describe: call.name.clone(),
             call,
             handler: None,
@@ -1601,6 +1884,14 @@ impl ToolSlot {
             result: ToolResult::default(),
             done: false,
             doom: false,
+        }
+    }
+    fn add_refs(&self, data: &mut Value) {
+        if let Some(id) = &self.full_output {
+            data["outputRef"] = json!(id);
+        }
+        if let Some(id) = &self.media {
+            data["mediaRef"] = json!(id);
         }
     }
     fn set_result(&mut self, result: ToolResult) {
@@ -1791,7 +2082,7 @@ fn limit_tool_output(content: &str, max: usize) -> String {
     }
     let cut = truncate_utf8(content, max);
     format!(
-        "{}\n...[truncated, {} total chars]",
+        "{}\n...[truncated, {} total bytes]",
         &content[..cut],
         content.len()
     )
@@ -1807,12 +2098,88 @@ fn truncate_utf8(text: &str, max: usize) -> usize {
     cut
 }
 
+/// Include call-time instructions, schema and output reservation. Only
+/// reduce the projected request, never the persisted conversation.
+fn fit_request(
+    request: &mut ChatRequest,
+    config: &RunConfig,
+    profile: &ModelProfile,
+    schema: u64,
+) -> Result<u64, RunError> {
+    let (window, max_output) = model_context_limits(config, profile);
+    let reserved = request.max_tokens.unwrap_or(max_output);
+    let mut projected = estimate_turn_tokens(&request.messages).saturating_add(schema);
+    if !config.compaction_enabled || window == 0 {
+        return Ok(projected);
+    }
+    let available = window.saturating_sub(reserved);
+    if projected <= available {
+        return Ok(projected);
+    }
+    let mut messages = std::mem::take(&mut request.messages);
+    // The final reminder is synthetic and must not displace the actual goal.
+    let reminder = if messages
+        .last()
+        .is_some_and(|m| m.role == Role::User && m.text_content().ends_with(MAX_STEPS_PROMPT))
+    {
+        messages.pop()
+    } else {
+        None
+    };
+    let extra = schema
+        + reminder
+            .as_ref()
+            .map_or(0, |m| estimate_turn_tokens(std::slice::from_ref(m)));
+    let budget = available.saturating_sub(extra);
+    messages = snip_head(messages, budget, config.keep_recent_tool_steps);
+    messages.extend(reminder);
+    projected = estimate_turn_tokens(&messages).saturating_add(schema);
+    if projected > available {
+        return Err(RunError::Llm(format!("protected context needs approximately {projected} input tokens, only {available} available after output reservation")));
+    }
+    request.messages = messages;
+    Ok(projected)
+}
+
+fn limit_batch(messages: &mut [Message], config: &RunConfig, profile: &ModelProfile) {
+    let (window, out) = model_context_limits(config, profile);
+    let budget = (window.saturating_sub(out) * 12 / 100).min(24000);
+    if budget > 0 && estimate_turn_tokens(messages) > budget {
+        let share = (budget as usize * 4) / messages.len().max(1);
+        for message in messages {
+            if message.name.as_deref() == Some("ask_user") {
+                continue;
+            }
+            let id = message.tool_call_id.as_deref().unwrap_or_default();
+            let hint = recall_hint(id);
+            let content = message.text_content();
+            if content.len() > share {
+                let cut = truncate_utf8(&content, share.saturating_sub(hint.len() + 32));
+                set_message_text(
+                    message,
+                    &format!("{}...[batch truncated]{hint}", &content[..cut]),
+                );
+            }
+        }
+    }
+}
+
+fn cap_replayed_batches(messages: &mut [Message], config: &RunConfig, profile: &ModelProfile) {
+    for batch in messages
+        .split_mut(|m| m.role != Role::Tool)
+        .filter(|b| !b.is_empty())
+    {
+        limit_batch(batch, config, profile);
+    }
+}
+
 fn compact_messages(
     mut messages: Vec<Message>,
     config: &RunConfig,
     last_actual: u64,
     est_sent: u64,
     profile: &ModelProfile,
+    overhead: u64,
 ) -> Vec<Message> {
     if messages.len() <= 1 {
         return messages;
@@ -1822,45 +2189,173 @@ fn compact_messages(
     if high == 0 {
         return messages;
     }
-    let delta = estimate_turn_tokens(&messages).saturating_sub(est_sent);
-    let pressure = if last_actual > 0 {
-        last_actual + delta > high
+    let (window, out) = model_context_limits(config, profile);
+    let available = window.saturating_sub(out);
+    if context_pressure(&messages, last_actual, est_sent, overhead)
+        <= high.min(available * 70 / 100)
+    {
+        return messages;
+    }
+    let budget = light_target(config, available, overhead);
+    shrink_messages(messages, config, budget, false, available)
+}
+
+fn context_pressure(messages: &[Message], last_actual: u64, est_sent: u64, overhead: u64) -> u64 {
+    let estimated = estimate_turn_tokens(messages);
+    let actual = if estimated >= est_sent {
+        last_actual.saturating_add(estimated - est_sent)
     } else {
-        estimate_turn_tokens(&messages) > high
+        last_actual.saturating_sub(est_sent - estimated)
     };
-    if !pressure {
-        return messages;
-    }
-    shrink_messages(messages, config)
+    estimated.saturating_add(overhead).max(actual)
 }
 
-/// Compaction without the pressure check, for when the provider has already
-/// rejected the prompt as too long.
-fn force_compact_messages(messages: Vec<Message>, config: &RunConfig) -> Vec<Message> {
-    if messages.len() <= 1 {
-        return messages;
-    }
-    shrink_messages(keep_complete_tool_pairs(messages), config)
-}
-
-fn shrink_messages(mut messages: Vec<Message>, config: &RunConfig) -> Vec<Message> {
-    let protected = recent_tool_call_ids(&messages, config.keep_recent_tool_steps);
-    messages = dedup_tool_results(messages);
-    messages = prune_tool_results(messages, config.tool_truncate_chars, &protected);
-
-    let mut retain_ratio = config.compaction_low_water_ratio;
-    if retain_ratio <= 0.0 {
-        retain_ratio = 0.5;
-    }
-    if retain_ratio > 1.0 {
-        retain_ratio = 1.0;
-    }
-    let budget = (messages_byte_size(&messages) as f64 * retain_ratio) as usize;
-    if messages_byte_size(&messages) > budget {
-        snip_head(messages, budget, config.keep_recent_tool_steps)
+fn light_target(config: &RunConfig, available: u64, overhead: u64) -> u64 {
+    let low = config.compaction_low_water_ratio;
+    let ratio = if low > 0. && low < config.compaction_trigger_ratio {
+        low
     } else {
-        messages
+        0.50_f64.min(config.compaction_trigger_ratio * 0.75)
+    };
+    ((available as f64 * ratio) as u64).saturating_sub(overhead)
+}
+
+// A provider rejection overrides local estimates. Force a strictly smaller retry.
+fn force_compact_messages(messages: Vec<Message>, config: &RunConfig) -> Vec<Message> {
+    let budget = estimate_turn_tokens(&messages) / 2;
+    shrink_messages(
+        keep_complete_tool_pairs(messages),
+        config,
+        budget,
+        true,
+        budget * 2,
+    )
+}
+
+fn shrink_messages(
+    mut messages: Vec<Message>,
+    config: &RunConfig,
+    budget: u64,
+    emergency: bool,
+    available: u64,
+) -> Vec<Message> {
+    let mut protected = recent_tool_positions(&messages, config.keep_recent_tool_steps);
+    let mut remaining = available / 5;
+    for i in protected.clone().into_iter().rev() {
+        let size = estimate_turn_tokens(&messages[i..=i]);
+        if size > remaining {
+            protected.remove(&i);
+        } else {
+            remaining -= size;
+        }
     }
+    messages = dedup_tool_results(messages, &protected);
+    messages = prune_tool_results(messages, config.tool_truncate_chars, &protected);
+    let mut total = estimate_turn_tokens(&messages);
+    let newest = messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        .unwrap_or(0);
+    // Reduce older tool observations only. Keep the active batch's images and
+    // all user attachments intact. Reopening the journal restores the media.
+    for (i, m) in messages.iter_mut().enumerate() {
+        if total <= budget {
+            break;
+        }
+        if i >= newest
+            || protected.contains(&i)
+            || m.role != Role::Tool
+            || m.name.as_deref() == Some("ask_user")
+        {
+            continue;
+        }
+        let before = estimate_turn_tokens(std::slice::from_ref(m));
+        let old = m.content.len();
+        m.content
+            .retain(|p| !matches!(p, ContentPart::Image { .. }));
+        if old != m.content.len() {
+            m.content.push(ContentPart::text(
+                "[Earlier image omitted. Re-read the source if needed.]",
+            ));
+        }
+        if before > 256 {
+            let hint = recall_hint(m.tool_call_id.as_deref().unwrap_or_default());
+            let content = m.text_content();
+            if content.len() > 1024 && old == m.content.len() {
+                let cut = truncate_utf8(&content, 768);
+                set_message_text(
+                    m,
+                    &format!("{}...[older output shortened]{hint}", &content[..cut]),
+                );
+            }
+        }
+        total = total.saturating_sub(before) + estimate_turn_tokens(std::slice::from_ref(m));
+    }
+    if total > budget {
+        messages = preview_file_mutations(messages, false);
+        total = estimate_turn_tokens(&messages);
+        if total > budget {
+            messages = preview_file_mutations(messages, true);
+            total = estimate_turn_tokens(&messages);
+        }
+    }
+    if !emergency || total <= budget {
+        return messages;
+    }
+    snip_head(messages, budget, config.keep_recent_tool_steps)
+}
+
+/// Turn complete calls with large file payloads into ordinary historical text.
+/// Prefer the older batches before projecting the latest completed batch.
+fn preview_file_mutations(messages: Vec<Message>, include_latest: bool) -> Vec<Message> {
+    let newest = messages
+        .iter()
+        .rposition(|m| m.role == Role::User || !m.tool_calls.is_empty());
+    let mut projected = Vec::with_capacity(messages.len());
+    let mut iter = messages.into_iter().enumerate().peekable();
+    while let Some((index, mut assistant)) = iter.next() {
+        if (!include_latest && newest.is_none_or(|last| index >= last))
+            || assistant.entry_id == 0
+            || assistant.tool_calls.is_empty()
+        {
+            projected.push(assistant);
+            continue;
+        }
+        let mut retained_results = Vec::new();
+        for call in std::mem::take(&mut assistant.tool_calls) {
+            if !iter.peek().is_some_and(|(_, result)| {
+                result.role == Role::Tool && result.tool_call_id.as_deref() == Some(&call.id)
+            }) {
+                assistant.tool_calls.push(call);
+                continue;
+            }
+            let (_, result) = iter.next().expect("paired result");
+            if result
+                .content
+                .iter()
+                .all(|part| matches!(part, ContentPart::Text { .. }))
+            {
+                if let Some(preview) = agent_core::file_mutation_preview(
+                    assistant.entry_id,
+                    &call.id,
+                    &call.name,
+                    &call.arguments,
+                ) {
+                    assistant.reasoning = None;
+                    assistant.content.push(ContentPart::text(format!(
+                        "\n[{preview}]\nTool result: {}",
+                        result.text_content()
+                    )));
+                    continue;
+                }
+            }
+            assistant.tool_calls.push(call);
+            retained_results.push(result);
+        }
+        projected.push(assistant);
+        projected.extend(retained_results);
+    }
+    projected
 }
 
 fn model_context_limits(config: &RunConfig, profile: &ModelProfile) -> (u64, u64) {
@@ -1903,27 +2398,22 @@ fn set_message_text(message: &mut Message, value: &str) {
     message.content = parts;
 }
 
-fn recent_tool_call_ids(messages: &[Message], keep: usize) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    if keep == 0 {
-        return ids;
-    }
-    let mut found = 0;
-    for message in messages.iter().rev() {
-        if message.role != Role::Assistant || message.tool_calls.is_empty() {
-            continue;
-        }
-        for call in &message.tool_calls {
-            if !call.id.is_empty() {
-                ids.insert(call.id.clone());
-            }
-        }
-        found += 1;
-        if found >= keep {
-            break;
-        }
-    }
-    ids
+fn recent_tool_positions(messages: &[Message], keep: usize) -> BTreeSet<usize> {
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        .take(keep)
+        .flat_map(|(i, m)| i + 1..i + 1 + m.tool_calls.len())
+        .collect()
+}
+
+fn recall_hint(id: &str) -> String {
+    format!(
+        "\n[Recall via recall_tool_result {}]",
+        json!({"call_id":id,"offset":0})
+    )
 }
 
 fn is_pinned_compaction_tool(name: &str) -> bool {
@@ -1986,87 +2476,51 @@ fn assistant_has_pinned_tools(message: &Message, names: &BTreeMap<String, String
     false
 }
 
-fn tool_value_string(value: &Value) -> String {
-    match value {
-        Value::Null => "<nil>".into(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        Value::Array(items) => {
-            let inner = items
-                .iter()
-                .map(tool_value_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("[{inner}]")
-        }
-        Value::Object(map) => {
-            let inner = map
-                .iter()
-                .map(|(key, value)| format!("{key}:{}", tool_value_string(value)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("map[{inner}]")
-        }
-    }
-}
-
 fn tool_input_key(arguments: &Value) -> String {
-    let Some(map) = arguments.as_object() else {
-        return String::new();
-    };
-    let mut keys: Vec<&String> = map.keys().filter(|key| !key.starts_with("__")).collect();
-    keys.sort();
-    let mut out = String::new();
-    for key in keys {
-        out.push_str(key);
-        out.push('=');
-        out.push_str(&tool_value_string(&map[key]));
-        out.push(',');
+    let mut key = arguments.clone();
+    if let Some(obj) = key.as_object_mut() {
+        obj.retain(|name, _| !name.starts_with("__"));
     }
-    out
+    key.sort_all_objects();
+    key.to_string()
 }
 
-fn dedup_tool_results(mut messages: Vec<Message>) -> Vec<Message> {
-    let mut key_to_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for message in &messages {
-        if message.role == Role::Assistant {
-            for call in &message.tool_calls {
-                let key = format!("{}|{}", call.name, tool_input_key(&call.arguments));
-                key_to_ids.entry(key).or_default().push(call.id.clone());
+/// Pair by position within the assistant block. A repeated call with a new
+/// result (such as a file before/after an edit) must keep both observations.
+fn dedup_tool_results(mut messages: Vec<Message>, protected: &BTreeSet<usize>) -> Vec<Message> {
+    let mut seen = BTreeSet::new();
+    let mut duplicate = Vec::new();
+    for (i, msg) in messages.iter().enumerate().rev() {
+        for (n, call) in msg.tool_calls.iter().enumerate() {
+            let idx = i + 1 + n;
+            let Some(result) = messages.get(idx) else {
+                continue;
+            };
+            if result.role != Role::Tool
+                || result.tool_call_id.as_deref() != Some(&call.id)
+                || is_pinned_compaction_tool(&call.name)
+                || result
+                    .content
+                    .iter()
+                    .any(|p| !matches!(p, ContentPart::Text { .. }))
+            {
+                continue;
+            }
+            let text = result.text_content();
+            if text.len() > 96
+                && !seen.insert((call.name.clone(), call.arguments.to_string(), text))
+                && !protected.contains(&idx)
+            {
+                duplicate.push((idx, call.name.clone()));
             }
         }
     }
-    let mut dup_ids = BTreeSet::new();
-    for ids in key_to_ids.values() {
-        if ids.len() <= 1 {
-            continue;
-        }
-        for id in &ids[..ids.len() - 1] {
-            dup_ids.insert(id.clone());
-        }
-    }
-    if dup_ids.is_empty() {
-        return messages;
-    }
-    let names = tool_call_names_by_id(&messages);
-    for index in 0..messages.len() {
-        if messages[index].role != Role::Tool {
-            continue;
-        }
-        let Some(call_id) = messages[index].tool_call_id.clone() else {
-            continue;
-        };
-        if !dup_ids.contains(&call_id) {
-            continue;
-        }
-        let name = compaction_tool_name(&messages, index, &names);
-        if is_pinned_compaction_tool(&name) {
-            continue;
-        }
-        let own_name = messages[index].name.clone().unwrap_or_default();
-        let text = format!("[dedup] {own_name}: 重复调用，同输入，参见最新结果");
-        set_message_text(&mut messages[index], &text);
+    for (idx, name) in duplicate {
+        let hint = recall_hint(messages[idx].tool_call_id.as_deref().unwrap_or_default());
+        set_message_text(
+            &mut messages[idx],
+            &format!("[dedup] {name}: identical output retained in later call{hint}"),
+        );
     }
     messages
 }
@@ -2103,7 +2557,7 @@ fn tool_result_prune_head_tail(threshold: usize) -> (usize, usize) {
 
 fn prune_tool_result_content(content: &str, mut threshold: usize) -> String {
     if threshold == 0 {
-        threshold = 8192;
+        threshold = 4096;
     }
     if content.len() <= threshold || is_tool_result_pruned(content) {
         return content.into();
@@ -2141,10 +2595,10 @@ fn stub_read_skill_result(content: &str) -> String {
 fn prune_tool_results(
     mut messages: Vec<Message>,
     mut threshold: usize,
-    protected: &BTreeSet<String>,
+    protected: &BTreeSet<usize>,
 ) -> Vec<Message> {
     if threshold == 0 {
-        threshold = 8192;
+        threshold = 4096;
     }
     let names = tool_call_names_by_id(&messages);
     for index in 0..messages.len() {
@@ -2157,19 +2611,25 @@ fn prune_tool_results(
         }
         if name == "read_skill" {
             let content = messages[index].text_content();
-            let stubbed = stub_read_skill_result(&content);
+            let mut stubbed = stub_read_skill_result(&content);
+            if stubbed != content {
+                stubbed.push_str(&recall_hint(
+                    messages[index].tool_call_id.as_deref().unwrap_or_default(),
+                ));
+            }
             set_message_text(&mut messages[index], &stubbed);
             continue;
         }
-        if messages[index]
-            .tool_call_id
-            .as_ref()
-            .is_some_and(|id| protected.contains(id))
-        {
+        if protected.contains(&index) {
             continue;
         }
         let content = messages[index].text_content();
-        let pruned = prune_tool_result_content(&content, threshold);
+        let mut pruned = prune_tool_result_content(&content, threshold);
+        if pruned != content && !pruned.contains("[Recall via recall_tool_result") {
+            pruned.push_str(&recall_hint(
+                messages[index].tool_call_id.as_deref().unwrap_or_default(),
+            ));
+        }
         set_message_text(&mut messages[index], &pruned);
     }
     messages
@@ -2261,125 +2721,85 @@ fn post_goal_retain_start(messages: &[Message], last_user: usize, keep: usize) -
     last_user + 1
 }
 
-fn snip_head(messages: Vec<Message>, budget: usize, keep: usize) -> Vec<Message> {
-    let system_count = messages
-        .iter()
-        .take_while(|message| message.role == Role::System)
-        .count();
-    let last_user = (system_count..messages.len())
-        .rev()
-        .find(|&index| messages[index].role == Role::User);
-    let end = last_user.unwrap_or(messages.len());
-    let result = snip_range(messages, system_count, end, budget, None);
-    if messages_byte_size(&result) <= budget {
-        return result;
+// Keep tool batches atomic. Measure each block once and drain in a single pass.
+fn snip_head(messages: Vec<Message>, budget: u64, keep: usize) -> Vec<Message> {
+    let mut total = estimate_turn_tokens(&messages);
+    if total <= budget {
+        return messages;
     }
-    let Some(last_user) = last_user else {
-        return result;
+    let goal = messages
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(messages.len());
+    let retain = if goal < messages.len() {
+        post_goal_retain_start(&messages, goal, keep)
+    } else {
+        messages.len()
     };
-    let retain_start = post_goal_retain_start(&result, last_user, keep);
-    snip_range(result, last_user + 1, retain_start, budget, Some(last_user))
-}
-
-fn snip_range(
-    mut result: Vec<Message>,
-    start: usize,
-    mut end: usize,
-    budget: usize,
-    mut goal_idx: Option<usize>,
-) -> Vec<Message> {
-    let names = tool_call_names_by_id(&result);
-    let mut index = start;
-    while index < end && index < result.len() {
-        if messages_byte_size(&result) <= budget {
+    let names = tool_call_names_by_id(&messages);
+    let safe_label = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
+    };
+    let mut out = Vec::with_capacity(messages.len());
+    let mut removed = VecDeque::new();
+    let mut iter = messages.into_iter().enumerate().peekable();
+    while let Some((i, m)) = iter.next() {
+        let batch = m.role == Role::Assistant && !m.tool_calls.is_empty();
+        let eligible = i < goal || (i > goal && i < retain && batch);
+        if total <= budget
+            || !eligible
+            || matches!(m.role, Role::System | Role::Developer | Role::Tool)
+            || assistant_has_pinned_tools(&m, &names)
+        {
+            out.push(m);
+            continue;
+        }
+        total = total.saturating_sub(estimate_turn_tokens(std::slice::from_ref(&m)));
+        for call in &m.tool_calls {
+            if iter.peek().is_some_and(|(_, next)| {
+                next.role == Role::Tool && next.tool_call_id.as_deref() == Some(&call.id)
+            }) {
+                let (_, result) = iter.next().unwrap();
+                total = total.saturating_sub(estimate_turn_tokens(std::slice::from_ref(&result)));
+                if safe_label(&call.id) && safe_label(&call.name) {
+                    if removed.len() == 8 {
+                        removed.pop_front();
+                    }
+                    removed.push_back((call.name.clone(), call.id.clone()));
+                }
+            }
+        }
+    }
+    // Do not stack generated index parts across successive pressure cycles.
+    const NOTE: &str = "[Earlier tool calls (name, call_id): ";
+    if !removed.is_empty() {
+        if let Some(user) = out.iter_mut().rfind(|m| m.role == Role::User) {
+            if user.content.len() > 1
+                && matches!(user.content.first(), Some(ContentPart::Text{text}) if text.starts_with(NOTE) && text.ends_with("or recall_history.]\n"))
+            {
+                user.content.remove(0);
+                total = estimate_turn_tokens(&out);
+            }
+        }
+    }
+    // Metadata only. Never retain arguments or tool output in this index.
+    while !removed.is_empty() {
+        let note = format!(
+            "{NOTE}{}. Use recall_tool_result or recall_history.]\n",
+            json!(removed)
+        );
+        if total + (note.len() as u64).div_ceil(4) <= budget {
+            if let Some(user) = out.iter_mut().rfind(|m| m.role == Role::User) {
+                user.content.insert(0, ContentPart::text(note));
+            }
             break;
         }
-        if goal_idx == Some(index) {
-            index += 1;
-            continue;
-        }
-        let role = result[index].role.clone();
-        if role == Role::Tool
-            && is_pinned_compaction_tool(&compaction_tool_name(&result, index, &names))
-        {
-            index += 1;
-            continue;
-        }
-        if role == Role::Assistant && !result[index].tool_calls.is_empty() {
-            if assistant_has_pinned_tools(&result[index], &names) {
-                let ids: BTreeSet<String> = result[index]
-                    .tool_calls
-                    .iter()
-                    .map(|call| call.id.clone())
-                    .collect();
-                index += 1;
-                while index < end && index < result.len() {
-                    if result[index].role == Role::Tool
-                        && result[index]
-                            .tool_call_id
-                            .as_ref()
-                            .is_some_and(|id| ids.contains(id))
-                    {
-                        index += 1;
-                        continue;
-                    }
-                    break;
-                }
-                continue;
-            }
-            let ids: BTreeSet<String> = result[index]
-                .tool_calls
-                .iter()
-                .map(|call| call.id.clone())
-                .collect();
-            result.remove(index);
-            if let Some(goal) = goal_idx {
-                if goal > index {
-                    goal_idx = Some(goal - 1);
-                }
-            }
-            if end > index {
-                end -= 1;
-            }
-            let mut j = index;
-            while j < result.len() && j < end {
-                if result[j].role == Role::Tool
-                    && result[j]
-                        .tool_call_id
-                        .as_ref()
-                        .is_some_and(|id| ids.contains(id))
-                {
-                    result.remove(j);
-                    if let Some(goal) = goal_idx {
-                        if goal > j {
-                            goal_idx = Some(goal - 1);
-                        }
-                    }
-                    if end > j {
-                        end -= 1;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            continue;
-        }
-        let remove_plain = goal_idx.is_none_or(|goal| index < goal);
-        if remove_plain {
-            result.remove(index);
-            if let Some(goal) = goal_idx {
-                if goal > index {
-                    goal_idx = Some(goal - 1);
-                }
-            }
-            if end > index {
-                end -= 1;
-            }
-            continue;
-        }
-        index += 1;
+        removed.pop_front();
     }
-    result
+    out
 }
 
 fn text_content_len(message: &Message) -> usize {
@@ -2407,6 +2827,11 @@ fn estimate_turn_tokens(messages: &[Message]) -> u64 {
     let mut total: u64 = 0;
     for message in messages {
         let mut tokens = (role_str(&message.role).len()
+            + message
+                .reasoning
+                .as_ref()
+                .and_then(|r| r.text.as_ref())
+                .map_or(0, String::len)
             + text_content_len(message)
             + message.name.as_deref().unwrap_or("").len()
             + message.tool_call_id.as_deref().unwrap_or("").len()) as u64
@@ -2437,6 +2862,12 @@ fn messages_byte_size(messages: &[Message]) -> usize {
         .map(|message| {
             text_content_len(message)
                 + message
+                    .content
+                    .iter()
+                    .filter(|p| matches!(p, ContentPart::Image { .. }))
+                    .count()
+                    * 6400
+                + message
                     .reasoning
                     .as_ref()
                     .and_then(|reasoning| reasoning.text.as_ref())
@@ -2458,6 +2889,27 @@ fn messages_byte_size(messages: &[Message]) -> usize {
 #[cfg(test)]
 mod compaction_tests {
     use super::*;
+
+    #[test]
+    fn final_budget_preserves_goal_and_accounts_for_schema() {
+        let cfg = RunConfig {
+            compaction_enabled: true,
+            context_window: 600,
+            max_output_tokens: 100,
+            ..Default::default()
+        };
+        let mut request = ChatRequest {
+            messages: vec![
+                Message::user("x".repeat(5000)),
+                Message::user("important"),
+                Message::user(MAX_STEPS_PROMPT),
+            ],
+            ..Default::default()
+        };
+        assert!(fit_request(&mut request, &cfg, &ModelProfile::default(), 10).unwrap() <= 500);
+        assert_eq!(request.messages[0].text_content(), "important");
+        assert!(fit_request(&mut request, &cfg, &ModelProfile::default(), 501).is_err());
+    }
 
     #[test]
     fn call_time_context_stays_with_the_current_goal() {
@@ -2499,16 +2951,122 @@ mod compaction_tests {
         let mut ask = Message::tool("ask-id", "sensitive user answer");
         ask.name = Some("ask_user".into());
         let messages = prune_tool_results(vec![skill, ask], 8192, &protected);
-        assert_eq!(messages[0].text_content(), READ_SKILL_PRUNE_PLACEHOLDER);
+        assert!(messages[0].text_content().contains("recall_tool_result"));
         assert_eq!(messages[1].text_content(), "sensitive user answer");
         let again = prune_tool_results(messages, 8192, &protected);
-        assert_eq!(again[0].text_content(), READ_SKILL_PRUNE_PLACEHOLDER);
+        assert_eq!(
+            again[0]
+                .text_content()
+                .matches("recall_tool_result")
+                .count(),
+            1
+        );
     }
 }
 
 #[cfg(test)]
 mod extended_compaction_tests {
     use super::*;
+
+    #[test]
+    fn pruning_below_low_water_keeps_earlier_dialogue_and_recent_batch() {
+        let cfg = RunConfig {
+            context_window: 1100,
+            max_output_tokens: 100,
+            tool_truncate_chars: 400,
+            keep_recent_tool_steps: 1,
+            ..Default::default()
+        };
+        let mut old = Message::assistant("old");
+        old.tool_calls = vec![ToolCall::new("same", "read", json!({}))];
+        let mut new = Message::assistant("new");
+        new.tool_calls = vec![ToolCall::new("same", "read", json!({}))];
+        let messages = vec![
+            Message::user("first"),
+            old,
+            tool_message("same", "read", &"x".repeat(4500)),
+            Message::user("latest"),
+            new,
+            tool_message("same", "read", &"y".repeat(700)),
+        ];
+        let kept = compact_messages(messages, &cfg, 0, 0, &ModelProfile::default(), 50);
+        assert_eq!(kept.len(), 6);
+        assert!(kept[2].text_content().contains("recall_tool_result"));
+        assert_eq!(kept[5].text_content(), "y".repeat(700));
+        assert!(estimate_turn_tokens(&kept) + 50 <= 550);
+    }
+
+    #[test]
+    fn schema_pressure_evicts_whole_batches_with_a_bounded_recall_index() {
+        let cfg = RunConfig {
+            context_window: 1100,
+            max_output_tokens: 100,
+            keep_recent_tool_steps: 0,
+            ..Default::default()
+        };
+        let mut old = Message::assistant("");
+        old.tool_calls = vec![
+            ToolCall::new("c1", "read", json!({"path":"secret-path"})),
+            ToolCall::new("c2", "write", json!({})),
+        ];
+        let messages = vec![
+            Message::system("system"),
+            Message::user("goal"),
+            old,
+            tool_message("c1", "read", &"a".repeat(1400)),
+            tool_message("c2", "write", &"b".repeat(1400)),
+        ];
+        let kept = compact_messages(messages.clone(), &cfg, 0, 0, &ModelProfile::default(), 0);
+        assert_eq!(kept.len(), 5);
+        let light = compact_messages(messages, &cfg, 0, 0, &ModelProfile::default(), 250);
+        assert_eq!(light.len(), 5);
+        assert!(context_pressure(&light, 0, 0, 250) >= 920);
+        let kept = snip_head(light, light_target(&cfg, 1000, 250), 0);
+        assert_eq!(kept.len(), 2);
+        let note = kept[1].text_content();
+        assert!(note.contains("recall_history") && note.contains("c1") && note.contains("c2"));
+        assert!(!note.contains("secret-path"));
+        assert!(note.ends_with("goal"));
+        assert!(estimate_turn_tokens(&kept) + 150 <= 550);
+    }
+
+    #[test]
+    fn completed_large_write_lowers_pressure_before_summary_and_keeps_other_pairs() {
+        let config = RunConfig {
+            context_window: 2100,
+            max_output_tokens: 100,
+            ..Default::default()
+        };
+        let mut assistant = Message::assistant("editing");
+        assistant.entry_id = 42;
+        assistant.tool_calls = vec![
+            ToolCall::new(
+                "w",
+                "write",
+                json!({"path":"main.rs","content":"payload".repeat(1000)}),
+            ),
+            ToolCall::new("r", "read_file", json!({"path":"other.rs"})),
+        ];
+        let goal = Message::user("fix bug");
+        let before = vec![
+            goal.clone(),
+            assistant.clone(),
+            tool_message("w", "write", "Wrote main.rs"),
+            tool_message("r", "read_file", "data"),
+        ];
+        let sent = estimate_turn_tokens(&[goal]);
+        assert!(context_pressure(&before, sent, sent, 0) >= 1600);
+        let after = compact_messages(before, &config, sent, sent, &ModelProfile::default(), 0);
+        assert!(context_pressure(&after, sent, sent, 0) < 1000);
+        assert_eq!(after[1].tool_calls[0].id, "r");
+        assert_eq!(after[2].tool_call_id.as_deref(), Some("r"));
+        let preview = after[1].text_content();
+        assert!(preview.contains("Wrote main.rs") && preview.contains(r#""entry_id":42"#));
+        assert!(!preview.contains("payloadpayload"));
+
+        let pending = preview_file_mutations(vec![assistant.clone()], true);
+        assert_eq!(pending, vec![assistant]);
+    }
 
     fn tool_message(id: &str, name: &str, content: &str) -> Message {
         let mut message = Message::tool(id, content);
@@ -2617,11 +3175,15 @@ mod extended_compaction_tests {
         ];
         let names = tool_call_names_by_id(&messages);
         assert_eq!(compaction_tool_name(&messages, 1, &names), "write");
-        let deduped = dedup_tool_results(messages);
-        assert_eq!(
-            deduped[1].text_content(),
-            "[dedup] write: 重复调用，同输入，参见最新结果"
-        );
+        let mut same = messages.clone();
+        for i in [1, 4] {
+            set_message_text(&mut same[i], &"x".repeat(500));
+        }
+        assert!(dedup_tool_results(same, &BTreeSet::new())[1]
+            .text_content()
+            .starts_with("[dedup]"));
+        let deduped = dedup_tool_results(messages, &BTreeSet::new());
+        assert_eq!(deduped[1].text_content(), "old");
         assert_eq!(deduped[2].text_content(), "keep answer");
         assert_eq!(deduped[4].text_content(), "new");
         assert_eq!(deduped[5].text_content(), "latest answer");
@@ -2634,6 +3196,27 @@ mod extended_compaction_tests {
         assert_eq!(prune_tool_result_content(&pruned, 120), pruned);
         let small = prune_tool_result_content(&long, 70);
         assert!(small.contains(TOOL_RESULT_PRUNE_MARKER));
+    }
+
+    #[test]
+    fn audit_snip_after_old_turn_removed() {
+        let mut read = Message::new(Role::Assistant, vec![]);
+        read.tool_calls = vec![ToolCall::new("r", "read", json!({}))];
+        let messages = vec![
+            Message::system("system"),
+            Message::user("old"),
+            Message::assistant("previous"),
+            Message::user("goal"),
+            read,
+            tool_message("r", "read", &"x".repeat(4000)),
+            Message::assistant("done"),
+        ];
+        let result = snip_head(messages, 512, 0);
+        assert!(
+            messages_byte_size(&result) <= 512,
+            "bytes {}",
+            messages_byte_size(&result)
+        );
     }
 
     #[test]
@@ -2671,7 +3254,7 @@ mod extended_compaction_tests {
             Message::user("goal"),
             Message::assistant("done"),
         ];
-        let budget = messages_byte_size(&[
+        let budget = estimate_turn_tokens(&[
             Message::system("sys"),
             Message::user("goal"),
             Message::assistant("done"),
@@ -2686,11 +3269,11 @@ mod extended_compaction_tests {
     fn limit_tool_output_uses_truncation_marker_and_utf8_boundary() {
         assert_eq!(
             limit_tool_output("abcdefghij", 5),
-            "abcde\n...[truncated, 10 total chars]"
+            "abcde\n...[truncated, 10 total bytes]"
         );
         let cut = limit_tool_output("你好世界", 7);
         assert!(cut.starts_with("你好"));
-        assert!(cut.ends_with("\n...[truncated, 12 total chars]"));
+        assert!(cut.ends_with("\n...[truncated, 12 total bytes]"));
     }
 
     #[test]
@@ -2796,6 +3379,9 @@ mod loop_robustness_tests {
             Ok(())
         }
         fn settle(&self, call_id: &str, _: &str, _: &str, _: &str) -> Result<(), RunError> {
+            if self.fail_kind == "tool.settled" {
+                return Err(RunError::Persistence("disk full".into()));
+            }
             self.settled.lock().unwrap().push(call_id.into());
             Ok(())
         }
@@ -2822,6 +3408,33 @@ mod loop_robustness_tests {
             },
             provider,
         )
+    }
+
+    #[test]
+    fn durable_caps_archive_before_adding_a_recall_hint() {
+        struct Log;
+        impl TurnLog for Log {
+            fn append(&self, _: &str, _: Value) -> Result<(), RunError> {
+                Ok(())
+            }
+            fn object(&self, bytes: &[u8]) -> Result<Option<String>, RunError> {
+                assert_eq!(bytes, "完整输出".as_bytes());
+                Ok(Some("object".into()))
+            }
+        }
+        let (runner, _) = runner_with(vec![], Arc::new(Log), vec![]);
+        for error in ["", "failure"] {
+            let mut slot = ToolSlot::new(ToolCall::new("same", "read", json!({})));
+            slot.err_label = error.into();
+            slot.content = "完整输出".into();
+            runner.cap_output(&mut slot, 7, "turn-2").unwrap();
+            assert_eq!(slot.full_output.as_deref(), Some("object"));
+            assert!(slot
+                .content
+                .starts_with("完整\n...[truncated, 12 total bytes]"));
+            assert!(slot.content.contains("recall_tool_result"));
+            assert!(slot.content.contains("turn-2") && slot.content.contains("same"));
+        }
     }
 
     struct ScriptedProvider {
@@ -3014,6 +3627,42 @@ mod loop_robustness_tests {
             .unwrap_err();
         assert!(matches!(error, RunError::Persistence(_)));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_receipt_stops_unstarted_calls() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tools = ["fast", "late"]
+            .into_iter()
+            .map(|name| {
+                Arc::new(CountingTool {
+                    name: name.into(),
+                    runs: runs.clone(),
+                    delay_ms: 0,
+                }) as Arc<dyn ToolHandler>
+            })
+            .collect();
+        let log = Arc::new(FailingLog {
+            fail_kind: "tool.settled".into(),
+            ..Default::default()
+        });
+        let (runner, _) = runner_with(
+            vec![Ok(TraceChatProvider::parallel_tool_calls(&[
+                ("a", "fast"),
+                ("b", "late"),
+            ]))],
+            log,
+            tools,
+        );
+        let result = runner
+            .run(
+                TurnContext::minimal("mock/model"),
+                RunConfig::default(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(RunError::Persistence(_))));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
