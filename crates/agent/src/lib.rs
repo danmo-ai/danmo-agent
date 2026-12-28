@@ -355,6 +355,14 @@ impl EmbeddedAgent {
             created_at: now,
             updated_at: now,
         };
+        let previous_model = self
+            .inner
+            .store
+            .session_runs(&record.request.external_session_id)?
+            .last()
+            .map(|run| run.request.model.model_ref())
+            .filter(|model| !model.is_empty());
+        let current_model = record.request.model.model_ref();
         let mut user_entry = serde_json::json!({"content":record.request.goal});
         if !record.request.attachments.is_empty() {
             user_entry["attachments"] =
@@ -362,13 +370,27 @@ impl EmbeddedAgent {
         }
         user_entry["presentation"] =
             user_message_payload(&record.request.goal, &record.request.attachments);
-        let initial = vec![
-            NewJournalEntry::timeline(
-                "turn.started",
-                serde_json::json!({"turnId":record.request.external_turn_id,"agentId":record.request.agent_id,"goal":record.request.goal}),
-            ),
-            NewJournalEntry::model("user", user_entry, true),
-        ];
+        let mut initial = vec![NewJournalEntry::timeline(
+            "turn.started",
+            serde_json::json!({"turnId":record.request.external_turn_id,"agentId":record.request.agent_id,"goal":record.request.goal}),
+        )];
+        if previous_model
+            .as_ref()
+            .is_some_and(|model| model != &current_model)
+        {
+            initial.push(NewJournalEntry::timeline(
+                "model.switched",
+                serde_json::json!({
+                    "status":"succeeded",
+                    "trigger":"host",
+                    "reason":"session_model_changed",
+                    "fromModel":previous_model,
+                    "toModel":current_model,
+                    "effectiveAt":"next_turn"
+                }),
+            ));
+        }
+        initial.push(NewJournalEntry::model("user", user_entry, true));
         let (record, lease) = self.inner.store.admit_linked(
             &record,
             initial,
@@ -2621,7 +2643,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(provider.exchanges().len(), 4);
-        assert_eq!(store.journal_by_kind("context.compacted").unwrap().len(), 1);
+        let compacted = store.journal_by_kind("context.compacted").unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].payload["status"], "succeeded");
+        assert_eq!(compacted[0].payload["operation"], "deep_summary");
+        assert_eq!(compacted[0].payload["summary"], "compact handoff");
+        assert_eq!(compacted[0].payload["retainFromOrdinal"], 4);
         let history = retained_resume_history(&store, &store.get(&id).unwrap(), Some(&cp)).unwrap();
         assert_eq!(history[0].text_content(), "hi");
         assert_eq!(history[1].tool_calls[0].id, "second");
@@ -2654,6 +2681,69 @@ mod tests {
         assert_eq!(store.pending_outbox().unwrap().len(), events.len());
         assert!(agent.running().unwrap().is_empty());
         assert!(!agent.cancel(&accepted.run_id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn timeline_marks_model_changes_without_repeating_same_model_events() {
+        let provider = Arc::new(TraceChatProvider::with_responses(vec![
+            TraceChatProvider::text("first"),
+            TraceChatProvider::text("second"),
+            TraceChatProvider::text("third"),
+        ]));
+        let store = Arc::new(SqliteRunStore::in_memory().unwrap());
+        let agent = EmbeddedAgent::new(
+            store,
+            Arc::new(FixedProviderFactory { provider }),
+            Arc::new(ToolCatalog::default()),
+        );
+        let request = SubmitRun {
+            command_id: "model-1".into(),
+            external_session_id: "session-models".into(),
+            external_turn_id: "turn-1".into(),
+            agent_id: "agent-1".into(),
+            model: agent_core::ModelSelection::new("mock", "model-a"),
+            goal: "first".into(),
+            ..Default::default()
+        };
+        for (command, turn, model, goal) in [
+            ("model-1", "turn-1", "model-a", "first"),
+            ("model-2", "turn-2", "model-b", "second"),
+            ("model-3", "turn-3", "model-b", "third"),
+        ] {
+            let accepted = agent
+                .submit(SubmitRun {
+                    command_id: command.into(),
+                    external_turn_id: turn.into(),
+                    model: agent_core::ModelSelection::new("mock", model),
+                    goal: goal.into(),
+                    ..request.clone()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                agent.wait_result(&accepted.run_id).await.unwrap().status,
+                "completed"
+            );
+        }
+        let page = agent
+            .timeline(agent_core::TimelineQuery {
+                session_id: "session-models".into(),
+                limit: 100,
+                ..Default::default()
+            })
+            .unwrap();
+        let switches: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| item.kind == "model.switched")
+            .collect();
+        assert_eq!(switches.len(), 1);
+        assert_eq!(switches[0].turn_id, "turn-2");
+        let payload = switches[0].payload.as_ref().unwrap();
+        assert_eq!(payload["fromModel"], "mock/model-a");
+        assert_eq!(payload["toModel"], "mock/model-b");
+        assert_eq!(payload["effectiveAt"], "next_turn");
+        assert_eq!(payload["status"], "succeeded");
     }
 
     #[tokio::test]

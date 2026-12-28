@@ -168,10 +168,16 @@ impl EmbeddedAgent {
         };
         finalize(&mut checkpoint)?;
         let event_payload = json!({
+            "status":"succeeded",
+            "trigger":"automatic",
+            "operation":"deep_summary",
             "filePath":format!("checkpoint_{}.json", checkpoint.turn_id),
             "turnsCompacted":request.messages.len(),
             "tokensBefore":request.token_estimate,
             "tokensAfter":checkpoint.summary.len().div_ceil(4)+request.todo_source.iter().skip(request.messages.len()).map(crate::policy::estimate_message_tokens).sum::<usize>(),
+            "summary":checkpoint.summary,
+            "retainFromTurnId":checkpoint.retain_from_turn_id,
+            "retainFromOrdinal":checkpoint.retain_from_ordinal,
         });
         let committed = self.inner.store.finalize_checkpoint(
             &record.id,

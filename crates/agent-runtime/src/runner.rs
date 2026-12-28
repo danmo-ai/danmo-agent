@@ -634,14 +634,24 @@ impl TurnRunner {
             }
             self.log.boundary()?;
             if config.compaction_enabled {
-                context.messages = compact_messages(
-                    context.messages,
+                let before = context.messages.clone();
+                let compacted = compact_messages(
+                    std::mem::take(&mut context.messages),
                     &config,
                     last_actual_tokens,
                     est_sent_tokens,
                     &limits,
                     overhead,
                 );
+                publish_context_trim(
+                    self.stream.as_ref(),
+                    &context,
+                    &before,
+                    &compacted,
+                    "context_pressure",
+                    overhead,
+                )?;
+                context.messages = compacted;
                 let pressure = context_pressure(
                     &context.messages,
                     last_actual_tokens,
@@ -661,6 +671,14 @@ impl TurnRunner {
                             cap_replayed_batches(&mut messages, &config, &limits);
                             let messages =
                                 compact_messages(messages, &config, 0, 0, &limits, overhead);
+                            publish_context_trim(
+                                self.stream.as_ref(),
+                                &context,
+                                &context.messages,
+                                &messages,
+                                "post_summary",
+                                overhead,
+                            )?;
                             let after = estimate_turn_tokens(&messages) + overhead;
                             context.messages = messages;
                             last_actual_tokens = 0;
@@ -689,8 +707,21 @@ impl TurnRunner {
                     ) >= available * 92 / 100
                 {
                     let budget = light_target(&config, available, overhead);
-                    context.messages =
-                        snip_head(context.messages, budget, config.keep_recent_tool_steps);
+                    let before = context.messages.clone();
+                    let compacted = snip_head(
+                        std::mem::take(&mut context.messages),
+                        budget,
+                        config.keep_recent_tool_steps,
+                    );
+                    publish_context_trim(
+                        self.stream.as_ref(),
+                        &context,
+                        &before,
+                        &compacted,
+                        "emergency_pressure",
+                        overhead,
+                    )?;
+                    context.messages = compacted;
                 }
             }
             let last_step = step == max_steps;
@@ -774,12 +805,31 @@ impl TurnRunner {
                         context.messages = match summary {
                             SummaryUpdate::Applied(mut messages) => {
                                 cap_replayed_batches(&mut messages, &config, &limits);
-                                compact_messages(messages, &config, 0, 0, &limits, overhead)
+                                let compacted =
+                                    compact_messages(messages, &config, 0, 0, &limits, overhead);
+                                publish_context_trim(
+                                    self.stream.as_ref(),
+                                    &context,
+                                    &context.messages,
+                                    &compacted,
+                                    "overflow_post_summary",
+                                    overhead,
+                                )?;
+                                compacted
                             }
-                            _ => force_compact_messages(
-                                std::mem::take(&mut context.messages),
-                                &config,
-                            ),
+                            _ => {
+                                let before = std::mem::take(&mut context.messages);
+                                let compacted = force_compact_messages(before.clone(), &config);
+                                publish_context_trim(
+                                    self.stream.as_ref(),
+                                    &context,
+                                    &before,
+                                    &compacted,
+                                    "context_overflow",
+                                    overhead,
+                                )?;
+                                compacted
+                            }
                         };
                         last_actual_tokens = 0;
                         messages_byte_size(&context.messages) >= before
@@ -2173,6 +2223,38 @@ fn cap_replayed_batches(messages: &mut [Message], config: &RunConfig, profile: &
     }
 }
 
+fn publish_context_trim(
+    stream: &dyn EventSink,
+    context: &TurnContext,
+    before: &[Message],
+    after: &[Message],
+    reason: &str,
+    overhead: u64,
+) -> Result<(), RunError> {
+    if before == after {
+        return Ok(());
+    }
+    let tokens_before = estimate_turn_tokens(before).saturating_add(overhead);
+    let tokens_after = estimate_turn_tokens(after).saturating_add(overhead);
+    stream.publish_checked(
+        &context.session_id,
+        &context.turn_id,
+        "context.trimmed",
+        json!({
+            "status":"succeeded",
+            "trigger":"automatic",
+            "operation":"light_trim",
+            "reason":reason,
+            "messagesBefore":before.len(),
+            "messagesAfter":after.len(),
+            "messagesRemoved":before.len().saturating_sub(after.len()),
+            "tokensBefore":tokens_before,
+            "tokensAfter":tokens_after,
+            "tokensFreed":tokens_before.saturating_sub(tokens_after),
+        }),
+    )
+}
+
 fn compact_messages(
     mut messages: Vec<Message>,
     config: &RunConfig,
@@ -2889,6 +2971,51 @@ fn messages_byte_size(messages: &[Message]) -> usize {
 #[cfg(test)]
 mod compaction_tests {
     use super::*;
+
+    #[test]
+    fn context_trim_events_include_ui_metrics_and_skip_noops() {
+        let stream = Arc::new(crate::trace::TraceEventSink::default());
+        let context = TurnContext::minimal("mock/model");
+        let before = vec![Message::user("goal"), Message::assistant("old details")];
+        let after = vec![Message::user("goal")];
+        publish_context_trim(
+            stream.as_ref(),
+            &context,
+            &before,
+            &after,
+            "context_pressure",
+            8,
+        )
+        .unwrap();
+        publish_context_trim(
+            stream.as_ref(),
+            &context,
+            &after,
+            &after,
+            "context_pressure",
+            8,
+        )
+        .unwrap();
+        let events = stream.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "context.trimmed");
+        let payload = &events[0]["payload"];
+        assert_eq!(payload["status"], "succeeded");
+        assert_eq!(payload["operation"], "light_trim");
+        assert_eq!(payload["messagesRemoved"], 1);
+        assert_eq!(
+            payload["tokensBefore"].as_u64(),
+            Some(estimate_turn_tokens(&before) + 8)
+        );
+        assert_eq!(
+            payload["tokensAfter"].as_u64(),
+            Some(estimate_turn_tokens(&after) + 8)
+        );
+        assert_eq!(
+            payload["tokensFreed"].as_u64(),
+            Some(estimate_turn_tokens(&before) - estimate_turn_tokens(&after))
+        );
+    }
 
     #[test]
     fn final_budget_preserves_goal_and_accounts_for_schema() {

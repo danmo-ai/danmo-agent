@@ -35,3 +35,15 @@ GET /api/v2/sessions/{sessionId}/timeline/stream?after={cursor}
 - SSE 使用 event: timeline 和 id: cursor，支持 Last-Event-ID。
 - 客户端按 item.id 去重，不按 createdAt 排序。
 - 嵌套 Run 默认包含在 Session 时间流，可用 runId 过滤。
+
+### 上下文与模型系统事件
+
+以下事件只进入 Timeline，不进入模型历史。宿主应渲染为可展开的系统事件节点，而不是聊天气泡：
+
+| type | 一级信息 | 展开信息 |
+| --- | --- | --- |
+| `context.trimmed` | 轻量裁减、`messagesRemoved`、`tokensFreed` | `reason`、裁减前后消息数与 token 数 |
+| `context.compacted` | 深度摘要、`turnsCompacted`、token 变化 | `summary`、保留游标、checkpoint 文件 |
+| `model.switched` | `fromModel → toModel` | `trigger`、`reason`、`effectiveAt` |
+
+公共字段 `status` 和 `trigger` 用于状态与来源展示。`context.trimmed` 仅在上下文实际变化时产生；`model.switched` 仅在同一 Session 的相邻根 Run 模型不同且从下一轮生效时产生。深度摘要保留原有 `context.compacted` 类型，并增加 `operation: deep_summary`、`summary`、`retainFromTurnId` 和 `retainFromOrdinal`，旧客户端可继续读取原有统计字段。
