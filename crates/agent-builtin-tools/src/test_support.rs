@@ -15,9 +15,21 @@ impl TestWorkspace {
         let root = root.into().clean();
         std::fs::create_dir_all(&root).expect("test workspace root");
         Self {
-            context: WorkspaceContext { root },
+            context: WorkspaceContext {
+                root,
+                ..Default::default()
+            },
         }
     }
+    #[cfg(test)]
+    pub(crate) fn with_accessible_directories(
+        mut self,
+        directories: Vec<agent_core::WorkspaceDirectory>,
+    ) -> Self {
+        self.context.accessible_directories = directories;
+        self
+    }
+
     pub(crate) fn tool_context(
         root: impl Into<PathBuf>,
         project_id: &str,

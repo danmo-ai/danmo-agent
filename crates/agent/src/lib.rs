@@ -2860,6 +2860,7 @@ mod tests {
                 Some(Arc::new(TestWorkspace {
                     context: WorkspaceContext {
                         root: self.root.clone(),
+                        ..Default::default()
                     },
                 }))
             }

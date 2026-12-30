@@ -60,13 +60,12 @@ impl ToolHandler for FileOpToolHandler {
         }
         let workspace = context.require_workspace().map_err(RunError::Tool)?;
         let turn_id = context.turn_id.as_str();
-        let root = workspace.context().root.clone();
         let source = workspace
-            .resolve_path(&path, true)
+            .resolve_path(&path, matches!(action.as_str(), "move" | "delete"))
             .map_err(RunError::Tool)?;
-        if source == root {
+        if is_workspace_root(workspace.as_ref(), &source) {
             return Err(RunError::Tool(
-                "refusing to operate on the project root".into(),
+                "refusing to operate on a workspace root".into(),
             ));
         }
         let metadata = std::fs::symlink_metadata(&source).map_err(|error| {
@@ -89,9 +88,17 @@ impl ToolHandler for FileOpToolHandler {
                 let destination = workspace
                     .resolve_path(&destination_path, true)
                     .map_err(RunError::Tool)?;
-                if destination == root {
+                if is_workspace_root(workspace.as_ref(), &destination) {
                     return Err(RunError::Tool(
-                        "refusing to operate on the project root".into(),
+                        "refusing to operate on a workspace root".into(),
+                    ));
+                }
+                if action == "move"
+                    && workspace_root(workspace.as_ref(), &source)
+                        != workspace_root(workspace.as_ref(), &destination)
+                {
+                    return Err(RunError::Tool(
+                        "cross-root moves are not supported; use an explicit copy instead".into(),
                     ));
                 }
                 if std::fs::symlink_metadata(&destination).is_ok() {
@@ -180,6 +187,23 @@ impl ToolHandler for FileOpToolHandler {
     }
 }
 
+fn workspace_root<'a>(workspace: &'a dyn agent_core::Workspace, path: &Path) -> Option<&'a Path> {
+    let context = workspace.context();
+    std::iter::once(context.root.as_path())
+        .chain(
+            context
+                .accessible_directories
+                .iter()
+                .map(|root| root.path.as_path()),
+        )
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+}
+
+fn is_workspace_root(workspace: &dyn agent_core::Workspace, path: &Path) -> bool {
+    workspace_root(workspace, path).is_some_and(|root| root == path)
+}
+
 fn copy_directory(source: &Path, destination: &Path) -> Result<usize, RunError> {
     let mut count = 0;
     for entry in WalkDir::new(source).follow_links(false) {
@@ -243,6 +267,27 @@ pub(crate) fn definitions(
 mod tests {
     use super::*;
     use crate::test_support::TestWorkspace;
+
+    #[test]
+    fn workspace_root_tracking_includes_accessible_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let docs = temp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let workspace =
+            TestWorkspace::new(temp.path().join("main")).with_accessible_directories(vec![
+                agent_core::WorkspaceDirectory {
+                    alias: "docs".into(),
+                    path: docs.clone(),
+                    ..Default::default()
+                },
+            ]);
+        assert_eq!(workspace_root(&workspace, &docs), Some(docs.as_path()));
+        assert!(is_workspace_root(&workspace, &docs));
+        assert_eq!(
+            workspace_root(&workspace, &docs.join("file.txt")),
+            Some(docs.as_path())
+        );
+    }
 
     #[tokio::test]
     async fn move_copy_delete_and_symlink_rules_are_enforced() {

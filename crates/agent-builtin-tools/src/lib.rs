@@ -7,6 +7,7 @@ mod search;
 #[cfg(test)]
 mod test_support;
 mod textfile;
+mod workspace;
 
 use std::sync::Arc;
 
@@ -15,7 +16,8 @@ use agent_runtime::ToolHandler;
 use agent_tool_registry::ToolDescriptor;
 use serde_json::Value;
 
-pub const BUILTIN_TOOL_IDS: [&str; 8] = [
+pub const BUILTIN_TOOL_IDS: [&str; 9] = [
+    "workspace_list",
     "read_file",
     "write",
     "edit",
@@ -35,6 +37,7 @@ pub fn builtin_tool_ids() -> Vec<String> {
 pub fn builtin_tool_definitions() -> Vec<(ToolDescriptor, Arc<dyn ToolHandler>)> {
     let state = Arc::new(files::FileToolState::default());
     let mut definitions = Vec::with_capacity(BUILTIN_TOOL_IDS.len());
+    definitions.extend(workspace::definitions());
     definitions.extend(files::definitions(state.clone()));
     definitions.extend(patch::definitions(state.clone()));
     definitions.extend(file_ops::definitions(state.clone()));

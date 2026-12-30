@@ -1,11 +1,47 @@
 use std::{path::PathBuf, sync::Arc};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{RunResolveContext, TurnPathEntry};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAccess {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+impl WorkspaceAccess {
+    pub fn is_writable(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ReadWrite => "read_write",
+        }
+    }
+}
+
+/// A user-configured directory available alongside the main workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkspaceDirectory {
+    pub id: String,
+    pub alias: String,
+    pub path: PathBuf,
+    pub description: String,
+    pub access: WorkspaceAccess,
+}
 
 /// Resolved workspace facts for one turn/tool execution.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceContext {
+    /// The sole default working directory for relative paths and commands.
     pub root: PathBuf,
+    pub accessible_directories: Vec<WorkspaceDirectory>,
 }
 
 /// Host-provided workspace boundary. Agent tools depend on this abstraction only.
