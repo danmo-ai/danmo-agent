@@ -914,6 +914,15 @@ impl EmbeddedAgent {
     /// repaired, then the newest parent run per session is resumed and the
     /// rest are failed.
     pub async fn recover_running(&self) -> Result<usize, AgentError> {
+        self.recover_running_with(|_| true).await
+    }
+
+    /// Recovers only runs accepted by the host policy. Excluded orphans are
+    /// closed as failed rather than being resumed with stale authorization.
+    pub async fn recover_running_with<F>(&self, should_resume: F) -> Result<usize, AgentError>
+    where
+        F: Fn(&RunRecord) -> bool,
+    {
         let store = &self.inner.store;
         let now = now_millis();
         store.expire_due()?;
@@ -940,6 +949,11 @@ impl EmbeddedAgent {
                 Err(StoreError::LeaseLost(_)) => continue,
                 Err(e) => return Err(e.into()),
             };
+            if !should_resume(run) {
+                recovery::repair_interrupted_run(store, &run.id)?;
+                self.fail_run(&run.id, "recovery rejected by current host policy")?;
+                continue;
+            }
             acquired += 1;
             let task = self.recover_claimed(
                 run,
@@ -2458,13 +2472,19 @@ mod tests {
                 Arc::new(TraceToolHandler::new("echo")),
             )
             .unwrap();
-        assert_eq!(agent.recover_running().await.unwrap(), 2);
+        assert_eq!(
+            agent
+                .recover_running_with(|record| record.id == "run-crash")
+                .await
+                .unwrap(),
+            1
+        );
         let resumed = agent.wait_result("run-crash").await.unwrap();
         assert_eq!(resumed.status, "completed");
         assert_eq!(resumed.summary, "resumed");
         let empty = agent.wait_result("run-empty").await.unwrap();
         assert_eq!(empty.status, "failed");
-        assert_eq!(empty.summary, "expired (process restarted)");
+        assert_eq!(empty.summary, "recovery rejected by current host policy");
 
         let entries = agent.model_history("run-crash").unwrap();
         assert!(entries.iter().any(|entry| {
